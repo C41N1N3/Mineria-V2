@@ -11,10 +11,10 @@ Architectural Boundary:
 """
 
 from dataclasses import dataclass
-from typing import Dict, List, Tuple, Any, Optional, Set, Mapping, Iterable, Union
+from typing import Dict, List, Tuple, Any, Optional, Mapping, Iterable
 
 
-from mineria.world.coordinates import CHUNK_SIZE, chunk_to_world_bounds
+from mineria.world.coordinates import chunk_to_world_bounds
 from mineria.blocks.registry import BLOCK_UVS, DEFAULT_BLOCK_UVS, FACE_COLORS
 
 

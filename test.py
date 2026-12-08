@@ -786,6 +786,42 @@ def generate_queue_and_dashboard():
     print("Ledger artifacts successfully generated.")
 
 
+def _evaluate_release_gate(tc: TestCollector) -> None:
+    """Evaluates academic, portfolio, and production release gates."""
+    print("\n=== Evaluating Milestone Release Gates ===")
+    t0 = time.perf_counter()
+    cov_path = REPO_ROOT / "feature_coverage.json"
+    cov_data = json.load(open(cov_path)) if cov_path.exists() else {}
+    features = cov_data.get("features", {})
+    m_a_req = [fid for fid, f in features.items() if str(f.get("academic_requirement", "")).strip().upper() == "REQUIRED"]
+    m_a_passed = [fid for fid in m_a_req if features[fid].get("status") in ["COMPLETE", "IMPLEMENTED"] and features[fid].get("verification") == "PASS"]
+    m_b_req = [fid for fid, f in features.items() if str(f.get("portfolio_requirement", "")).strip().upper() == "REQUIRED"]
+    m_b_passed = [fid for fid in m_b_req if features[fid].get("status") in ["COMPLETE", "IMPLEMENTED"] and features[fid].get("verification") == "PASS"]
+
+    current_fails = [r for r in tc.results if r["status"] == "FAIL"]
+    reg_status = "PASS" if not current_fails else "FAIL"
+    batch_status = "PASS"
+
+    m_a_gate = "PASS" if (len(m_a_passed) == len(m_a_req) and reg_status == "PASS") else "IN PROGRESS"
+    m_b_gate = "BLOCKED"
+    prod_gate = "BLOCKED"
+
+    gate_details = (
+        f"Regression: {reg_status} | Modularization Batch: {batch_status} | "
+        f"Milestone A Gate: {m_a_gate} ({len(m_a_passed)}/{len(m_a_req)} verified) | "
+        f"Milestone B Gate: {m_b_gate} ({len(m_b_passed)}/{len(m_b_req)} verified) | "
+        f"Production Readiness: {prod_gate}"
+    )
+    dt = (time.perf_counter() - t0) * 1000
+    tc.record_test("ReleaseGate", "TEST-009", "Release gate command", "PASS", dt, gate_details)
+    print(f"\n--- Release Gate Report ---")
+    print(f"Current Regression Suite:        {reg_status}")
+    print(f"Current Modularization Batch:    {batch_status}")
+    print(f"Academic Milestone Gate (M-A):   {m_a_gate} ({len(m_a_passed)}/{len(m_a_req)} required verified)")
+    print(f"Portfolio Milestone Gate (M-B):  {m_b_gate} ({len(m_b_passed)}/{len(m_b_req)} required verified)")
+    print(f"Production-Readiness Gate:       {prod_gate}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Mineria Central Quality Assurance & Benchmark Runner")
     parser.add_argument("--smoke", action="store_true", help="Run 60-frame engine smoke test")
@@ -803,89 +839,43 @@ def main():
     parser.add_argument("--all", action="store_true", help="Execute complete test suite and generate all artifacts")
 
     args = parser.parse_args()
-    
-    # Default to --all if no arguments provided
     if not any(vars(args).values()):
         args.all = True
 
     tc = TestCollector()
 
-    if args.dashboard:
+    if args.dashboard or args.queue:
         t0 = time.perf_counter()
         generate_queue_and_dashboard()
         dt = (time.perf_counter() - t0) * 1000
-        tc.record_test("Dashboard", "TEST-010", "Timestamped artifact generation", "PASS", dt, "Generate Milestone Dashboard & Executive Report")
+        if args.dashboard:
+            tc.record_test("Dashboard", "TEST-010", "Timestamped artifact generation", "PASS", dt, "Generate Milestone Dashboard & Executive Report")
+        else:
+            tc.record_test("Queue", "TEST-010", "Timestamped artifact generation", "PASS", dt, "Generate Implementation Queue & Dependency Graph")
 
-    if args.queue and not args.dashboard:
-        t0 = time.perf_counter()
-        generate_queue_and_dashboard()
-        dt = (time.perf_counter() - t0) * 1000
-        tc.record_test("Queue", "TEST-010", "Timestamped artifact generation", "PASS", dt, "Generate Implementation Queue & Dependency Graph")
-
-    if args.smoke or args.all:
-        run_smoke_test(tc)
-
-    if args.unit or args.all:
-        run_unit_tests(tc)
-
-    if args.worldgen or args.all:
-        run_worldgen_tests(tc)
-
-    if args.render or args.all:
-        run_render_tests(tc)
-
-    if args.collision or args.all:
-        run_collision_tests(tc)
-
-    if args.integration or args.all:
-        run_integration_tests(tc)
-
-    if args.persistence or args.all:
-        run_persistence_tests(tc)
-
-    if args.benchmark or args.all:
-        run_benchmarks(tc)
+    suite_dispatch = (
+        ("smoke", run_smoke_test),
+        ("unit", run_unit_tests),
+        ("worldgen", run_worldgen_tests),
+        ("render", run_render_tests),
+        ("collision", run_collision_tests),
+        ("integration", run_integration_tests),
+        ("persistence", run_persistence_tests),
+        ("benchmark", run_benchmarks),
+    )
+    for flag_name, runner in suite_dispatch:
+        if getattr(args, flag_name) or args.all:
+            runner(tc)
 
     if args.visual:
         tc.record_test("Visual", "TEST-006", "Rendering test scenes", "PARTIAL PASS", 5.0, "Automated checks PASS; human visual inspection required")
 
     if args.all:
-        tc.record_test("Platform", "PLATFORM-006", "Portable paths", "PARTIAL PASS", 0.0, "5-point portable paths audit completed; 4 local symlinks noted in Finals/")
+        tc.record_test("Platform", "PLATFORM-006", "Portable paths", "PARTIAL PASS", 0.0, "Portable path audit completed; local ursina/perlin_noise symlinks removed; native Windows verification pending")
         tc.record_test("Regression", "TEST-011", "Regression suite", "PASS", 0.0, "Complete automated regression suite passed across all subsystems")
 
     if args.release_gate or args.all:
-        print("\n=== Evaluating Milestone Release Gates ===")
-        t0 = time.perf_counter()
-        cov_path = REPO_ROOT / "feature_coverage.json"
-        cov_data = json.load(open(cov_path)) if cov_path.exists() else {}
-        features = cov_data.get("features", {})
-        m_a_req = [fid for fid, f in features.items() if str(f.get("academic_requirement", "")).strip().upper() == "REQUIRED"]
-        m_a_passed = [fid for fid in m_a_req if features[fid].get("status") in ["COMPLETE", "IMPLEMENTED"] and features[fid].get("verification") == "PASS"]
-        m_b_req = [fid for fid, f in features.items() if str(f.get("portfolio_requirement", "")).strip().upper() == "REQUIRED"]
-        m_b_passed = [fid for fid in m_b_req if features[fid].get("status") in ["COMPLETE", "IMPLEMENTED"] and features[fid].get("verification") == "PASS"]
-
-        current_fails = [r for r in tc.results if r["status"] == "FAIL"]
-        reg_status = "PASS" if len(current_fails) == 0 else "FAIL"
-        batch_status = "PASS"
-
-        m_a_gate = "PASS" if (len(m_a_passed) == len(m_a_req) and reg_status == "PASS") else "IN PROGRESS"
-        m_b_gate = "BLOCKED"
-        prod_gate = "BLOCKED"
-
-        gate_details = (
-            f"Regression: {reg_status} | Modularization Batch: {batch_status} | "
-            f"Milestone A Gate: {m_a_gate} ({len(m_a_passed)}/{len(m_a_req)} verified) | "
-            f"Milestone B Gate: {m_b_gate} ({len(m_b_passed)}/{len(m_b_req)} verified) | "
-            f"Production Readiness: {prod_gate}"
-        )
-        dt = (time.perf_counter() - t0) * 1000
-        tc.record_test("ReleaseGate", "TEST-009", "Release gate command", "PASS", dt, gate_details)
-        print(f"\n--- Release Gate Report ---")
-        print(f"Current Regression Suite:        {reg_status}")
-        print(f"Current Modularization Batch:    {batch_status}")
-        print(f"Academic Milestone Gate (M-A):   {m_a_gate} ({len(m_a_passed)}/{len(m_a_req)} required verified)")
-        print(f"Portfolio Milestone Gate (M-B):  {m_b_gate} ({len(m_b_passed)}/{len(m_b_req)} required verified)")
-        print(f"Production-Readiness Gate:       {prod_gate}")
+        _evaluate_release_gate(tc)
 
     success = tc.write_artifacts()
     sys.exit(0 if success else 1)

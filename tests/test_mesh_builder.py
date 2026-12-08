@@ -21,7 +21,6 @@ Mandatory 14 Verification Requirements:
 
 import sys
 import copy
-import math
 import subprocess
 import unittest
 from pathlib import Path
@@ -32,12 +31,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from mineria.rendering.mesh_builder import (
-    ChunkMeshData,
     build_chunk_mesh_data,
-    extract_mesh_buffers,
     FACE_NORMALS,
-    NORMALIZED_FACE_COLORS,
-    NORMALIZED_BLOCK_UVS,
 )
 from mineria.blocks.registry import BLOCK_UVS, DEFAULT_BLOCK_UVS, FACE_COLORS
 

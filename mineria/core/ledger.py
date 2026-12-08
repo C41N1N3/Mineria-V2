@@ -427,6 +427,64 @@ def save_feature_coverage(repo_root: Path, coverage_data: Dict[str, Any]) -> Non
         json.dump(coverage_data, f, indent=2)
 
 
+def _classify_feature(
+    f: Dict[str, Any],
+    hard_deps: List[str],
+    unblocks: List[str],
+    completed_features: Set[str],
+    current_os: str,
+    human_review_ids: Set[str],
+    platform_windows_ids: Set[str],
+    asset_waiting_categories: Set[str],
+) -> Tuple[str, Dict[str, Any]]:
+    """Assigns a single uncompleted feature to its queue category and reason."""
+    fid = f["id"]
+    item = dict(f)
+    item["name"] = CANONICAL_FEATURE_REGISTRY.get(fid, f.get("name", ""))
+    item["hard_deps"] = hard_deps
+    item["unblocks"] = unblocks
+    unresolved_deps = [dep for dep in hard_deps if dep not in completed_features]
+    item["unresolved_deps"] = unresolved_deps
+
+    status = str(f.get("status", "")).upper()
+    academic_req = str(f.get("academic_requirement", "")).strip().upper()
+
+    if fid in human_review_ids or "Human" in str(f.get("owner", "")):
+        item["category_reason"] = "Requires project owner / instructor explicit signoff"
+        return "WAITING FOR HUMAN REVIEW", item
+    if fid in platform_windows_ids and current_os != "windows":
+        item["category_reason"] = f"Requires native Windows environment (Current: {current_os})"
+        return "WAITING FOR PLATFORM", item
+    if f.get("category", "") in asset_waiting_categories and "WAITING" in status:
+        item["category_reason"] = "Waiting for original CC-BY / CC0 assets to replace fallback textures"
+        return "WAITING FOR ASSET", item
+    if academic_req == "DEFERRED" or status == "DEFERRED":
+        item["category_reason"] = "Deferred beyond Milestone A (Academic Release)"
+        return "DEFERRED", item
+    if unresolved_deps:
+        item["blockers"] = unresolved_deps
+        item["category_reason"] = f"Hard dependencies unresolved: {', '.join(unresolved_deps)}"
+        return "BLOCKED", item
+
+    item["blockers"] = []
+    item["category_reason"] = "All HARD dependencies satisfied; ready for immediate execution"
+    return "READY NOW", item
+
+
+def _promote_ready_after_current_work(categories: Dict[str, List[Dict[str, Any]]]) -> None:
+    """Moves blocked items whose unresolved deps are all in READY NOW to READY AFTER CURRENT WORK."""
+    ready_now_ids = {item["id"] for item in categories["READY NOW"]}
+    still_blocked = []
+    for item in categories["BLOCKED"]:
+        blockers = item.get("unresolved_deps", [])
+        if all(b in ready_now_ids for b in blockers):
+            item["category_reason"] = f"Unblocked immediately after current batch: {', '.join(blockers)}"
+            categories["READY AFTER CURRENT WORK"].append(item)
+        else:
+            still_blocked.append(item)
+    categories["BLOCKED"] = still_blocked
+
+
 def categorize_features(features: Dict[str, Any]) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, Set[str]]]:
     """
     Categorizes features into:
@@ -439,9 +497,9 @@ def categorize_features(features: Dict[str, Any]) -> Tuple[Dict[str, List[Dict[s
     - DEFERRED
     """
     current_os = platform.system().lower()
-
     unblocks_map: Dict[str, Set[str]] = {fid: set() for fid in features}
     hard_deps_map: Dict[str, List[str]] = {}
+    completed_features: Set[str] = set()
 
     for fid, f in features.items():
         hard_deps = parse_hard_dependencies(f.get("dependencies", ""))
@@ -449,24 +507,18 @@ def categorize_features(features: Dict[str, Any]) -> Tuple[Dict[str, List[Dict[s
         for dep in hard_deps:
             if dep in unblocks_map:
                 unblocks_map[dep].add(fid)
-
-    completed_features = set()
-    for fid, f in features.items():
-        status = str(f.get("status", "")).upper()
-        verif = str(f.get("verification", "")).upper()
-        if status in ["COMPLETE", "IMPLEMENTED"] and verif == "PASS":
+        if str(f.get("status", "")).upper() in ("COMPLETE", "IMPLEMENTED") and str(f.get("verification", "")).upper() == "PASS":
             completed_features.add(fid)
 
-    categories = {
+    categories: Dict[str, List[Dict[str, Any]]] = {
         "READY NOW": [],
         "READY AFTER CURRENT WORK": [],
         "BLOCKED": [],
         "WAITING FOR ASSET": [],
         "WAITING FOR PLATFORM": [],
         "WAITING FOR HUMAN REVIEW": [],
-        "DEFERRED": []
+        "DEFERRED": [],
     }
-
     human_review_ids = {"LEGAL-001", "LEGAL-002", "LEGAL-003", "LEGAL-004", "DOC-005", "DOC-007"}
     platform_windows_ids = {"PLATFORM-003", "PLATFORM-005", "BUILD-002"}
     asset_waiting_categories = {"ASSET", "AUDIO"}
@@ -474,55 +526,24 @@ def categorize_features(features: Dict[str, Any]) -> Tuple[Dict[str, List[Dict[s
     for fid, f in features.items():
         if fid in completed_features:
             continue
+        cat, item = _classify_feature(
+            f,
+            hard_deps_map[fid],
+            sorted(unblocks_map.get(fid, set())),
+            completed_features,
+            current_os,
+            human_review_ids,
+            platform_windows_ids,
+            asset_waiting_categories,
+        )
+        categories[cat].append(item)
 
-        item = dict(f)
-        item["name"] = CANONICAL_FEATURE_REGISTRY.get(fid, f.get("name", ""))
-        item["hard_deps"] = hard_deps_map[fid]
-        item["unblocks"] = sorted(list(unblocks_map.get(fid, set())))
-        
-        unresolved_deps = [dep for dep in hard_deps_map[fid] if dep not in completed_features]
-        item["unresolved_deps"] = unresolved_deps
-
-        status = str(f.get("status", "")).upper()
-        academic_req = str(f.get("academic_requirement", "")).strip().upper()
-
-        if fid in human_review_ids or "Human" in str(f.get("owner", "")):
-            item["category_reason"] = "Requires project owner / instructor explicit signoff"
-            categories["WAITING FOR HUMAN REVIEW"].append(item)
-        elif fid in platform_windows_ids and current_os != "windows":
-            item["category_reason"] = f"Requires native Windows environment (Current: {current_os})"
-            categories["WAITING FOR PLATFORM"].append(item)
-        elif f.get("category", "") in asset_waiting_categories and "WAITING" in status:
-            item["category_reason"] = "Waiting for original CC-BY / CC0 assets to replace fallback textures"
-            categories["WAITING FOR ASSET"].append(item)
-        elif academic_req == "DEFERRED" or status == "DEFERRED":
-            item["category_reason"] = "Deferred beyond Milestone A (Academic Release)"
-            categories["DEFERRED"].append(item)
-        elif len(unresolved_deps) > 0:
-            item["blockers"] = unresolved_deps
-            item["category_reason"] = f"Hard dependencies unresolved: {', '.join(unresolved_deps)}"
-            categories["BLOCKED"].append(item)
-        else:
-            item["blockers"] = []
-            item["category_reason"] = "All HARD dependencies satisfied; ready for immediate execution"
-            categories["READY NOW"].append(item)
-
-    ready_now_ids = {item["id"] for item in categories["READY NOW"]}
-    still_blocked = []
-    for item in categories["BLOCKED"]:
-        blockers = item.get("unresolved_deps", [])
-        if all(b in ready_now_ids for b in blockers):
-            item["category_reason"] = f"Unblocked immediately after current batch: {', '.join(blockers)}"
-            categories["READY AFTER CURRENT WORK"].append(item)
-        else:
-            still_blocked.append(item)
-    categories["BLOCKED"] = still_blocked
+    _promote_ready_after_current_work(categories)
 
     def sort_key(x):
         pr = PRIORITY_RANKS.get(x.get("priority", "P3 NORMAL"), 3)
         effort_val = EFFORT_WEIGHTS.get(x.get("effort", "M"), 5)
-        unblocks_count = -len(x.get("unblocks", []))
-        return (pr, unblocks_count, effort_val, x["id"])
+        return (pr, -len(x.get("unblocks", [])), effort_val, x["id"])
 
     for cat in categories:
         categories[cat].sort(key=sort_key)
@@ -722,13 +743,60 @@ def generate_milestone_dashboard_md(milestones: Dict[str, Any], meta: Dict[str, 
         "",
         "## Defect & Risk Summary",
         "- **P0 Blockers:** 0 active code defects. Headless execution verified.",
-        "- **P1 Architecture:** Monolithic prototype (`Finals/Mineria.py`) chunk meshing consumes ~33.5 ms (avg across 10 chunks). Separate pure CPU mesh-data construction (`MESH-017`) from main-thread graphics creation and upload, then benchmark multiple scheduling alternatives. Threading remains a research option, not an approved requirement.",
+        "- **P1 Architecture:** Prototype runtime (`Mineria.py`) chunk meshing now routes through extracted `mineria/rendering/mesh_builder.py` (`MESH-017`). Further modular separation of worldgen and entity controllers continues incrementally. Threading remains a research option, not an approved requirement.",
         "- **P1 Latency Target:** Fast Voxel DDA traversal avg=4.502 us vs <2.0 us target not met. DDA correctness: PASS | Sub-2-microsecond target: FAIL | Gameplay significance: NOT YET DETERMINED | Optimization decision: PENDING PROFILING | Native extension: NOT APPROVED.",
-        "- **Licensing Debt:** `texture.png` identified as prototype asset; replacement scheduled for Milestone B. Human licensing review pending.",
-        "- **Platform Debt:** Clean installation in isolated virtualenv without user-site packages or symlinks pending. Windows packaging not yet verified on native Windows runner."
+        "- **Licensing Debt:** `texture.png` fallback removed from runtime and excluded from distribution (`LEGAL-005`). Final human licensing review (`LEGAL-003`) pending.",
+        "- **Platform Debt:** Clean installation in isolated virtualenv without user-site packages or symlinks verified on Linux. Windows packaging not yet verified on native Windows runner."
     ])
 
     return "\n".join(lines)
+
+
+def _check_semantic_rules(fid: str, f: Dict[str, Any]) -> List[str]:
+    """Checks canonical name and rule-specific semantic invariants for one feature."""
+    mismatches: List[str] = []
+    canonical_name = CANONICAL_FEATURE_REGISTRY[fid]
+    actual_name = f.get("name", "")
+    if actual_name != canonical_name:
+        mismatches.append(f"{fid}: registered name '{actual_name}' does not match canonical '{canonical_name}'.")
+
+    rule = SEMANTIC_RULES.get(fid)
+    if not rule:
+        return mismatches
+
+    text_corpus = " ".join([
+        str(f.get("name", "")),
+        str(f.get("description", "")),
+        str(f.get("notes", "")),
+        str(f.get("acceptance_criteria", "")),
+    ]).lower()
+    for term in rule["forbidden_terms"]:
+        if term in text_corpus:
+            mismatches.append(f"{fid}: semantic misuse detected - contains forbidden concept '{term}'. {rule['rationale']}")
+
+    if f.get("status") == "COMPLETE" or f.get("verification") == "PASS":
+        if fid == "CORE-001":
+            mismatches.append("CORE-001: clean project installation cannot be marked COMPLETE/PASS without isolated virtual environment installation logs, disabled user-site packages, and dependency lock verification.")
+        elif fid == "LEGAL-003":
+            mismatches.append("LEGAL-003: asset provenance records cannot be marked COMPLETE/PASS while texture.png remains reference-derived and human licensing approval is pending.")
+        elif fid == "PHYS-005":
+            mismatches.append("PHYS-005: ground clamping cannot be marked COMPLETE/PASS until automated ground clamping tests exist (void recovery belongs to PHYS-011).")
+    return mismatches
+
+
+def _check_unapproved_decisions(fid: str, f: Dict[str, Any]) -> List[str]:
+    """Flags unapproved native extensions or mandatory threading clauses."""
+    issues: List[str] = []
+    full_text = " ".join([
+        str(f.get("notes", "")),
+        str(f.get("acceptance_criteria", "")),
+        str(f.get("verification_required", "")),
+    ]).lower()
+    if "cython" in full_text or "c-extension" in full_text or "c extension" in full_text:
+        issues.append(f"{fid}: schedules unapproved native extension (Cython / C extension is NOT APPROVED).")
+    if "requires thread" in full_text or "requires background thread" in full_text or "mandatory threading" in full_text:
+        issues.append(f"{fid}: mandates unapproved threading requirement (threading remains a research option, not an approved requirement).")
+    return issues
 
 
 def _validate_feature_entries(
@@ -746,11 +814,7 @@ def _validate_feature_entries(
             unknown_ids.append(f"Unknown feature ID '{fid}' not present in Canonical Feature Registry.")
             continue
 
-        canonical_name = CANONICAL_FEATURE_REGISTRY[fid]
-        actual_name = f.get("name", "")
-        if actual_name != canonical_name:
-            semantic_mismatches.append(f"{fid}: registered name '{actual_name}' does not match canonical '{canonical_name}'.")
-
+        semantic_mismatches.extend(_check_semantic_rules(fid, f))
         acad_req = f.get("academic_requirement")
         port_req = f.get("portfolio_requirement")
         sys_req = f.get("system_complete_requirement")
@@ -761,34 +825,7 @@ def _validate_feature_entries(
         if prio not in PRIORITY_RANKS:
             invalid_priorities.append(f"{fid}: invalid priority '{prio}'")
 
-        rule = SEMANTIC_RULES.get(fid)
-        if rule:
-            text_corpus = " ".join([
-                str(f.get("name", "")),
-                str(f.get("description", "")),
-                str(f.get("notes", "")),
-                str(f.get("acceptance_criteria", ""))
-            ]).lower()
-            for term in rule["forbidden_terms"]:
-                if term in text_corpus:
-                    semantic_mismatches.append(f"{fid}: semantic misuse detected - contains forbidden concept '{term}'. {rule['rationale']}")
-
-            if fid == "CORE-001" and (f.get("status") == "COMPLETE" or f.get("verification") == "PASS"):
-                semantic_mismatches.append("CORE-001: clean project installation cannot be marked COMPLETE/PASS without isolated virtual environment installation logs, disabled user-site packages, and dependency lock verification.")
-            elif fid == "LEGAL-003" and (f.get("status") == "COMPLETE" or f.get("verification") == "PASS"):
-                semantic_mismatches.append("LEGAL-003: asset provenance records cannot be marked COMPLETE/PASS while texture.png remains reference-derived and human licensing approval is pending.")
-            elif fid == "PHYS-005" and (f.get("status") == "COMPLETE" or f.get("verification") == "PASS"):
-                semantic_mismatches.append("PHYS-005: ground clamping cannot be marked COMPLETE/PASS until automated ground clamping tests exist (void recovery belongs to PHYS-011).")
-
-        full_text = " ".join([
-            str(f.get("notes", "")),
-            str(f.get("acceptance_criteria", "")),
-            str(f.get("verification_required", ""))
-        ]).lower()
-        if "cython" in full_text or "c-extension" in full_text or "c extension" in full_text:
-            unapproved_decisions.append(f"{fid}: schedules unapproved native extension (Cython / C extension is NOT APPROVED).")
-        if "requires thread" in full_text or "requires background thread" in full_text or "mandatory threading" in full_text:
-            unapproved_decisions.append(f"{fid}: mandates unapproved threading requirement (threading remains a research option, not an approved requirement).")
+        unapproved_decisions.extend(_check_unapproved_decisions(fid, f))
 
     return unknown_ids, semantic_mismatches, unapproved_decisions, invalid_milestones, invalid_priorities
 
@@ -1019,8 +1056,8 @@ def generate_blocker_report_md(repo_root: Path, categories: Dict[str, List[Dict[
         "## Active Architectural & Performance Risks",
         "| Risk ID | Severity | Subsystem | Description & Impact | Mitigation Strategy |",
         "| :--- | :---: | :--- | :--- | :--- |",
-        "| **RISK-001** | `P1 HIGH` | Core Architecture | **Monolithic Single-File Debt (`Finals/Mineria.py`)**: Chunk meshing, worldgen, and mob AI remain tightly coupled in the 880-line prototype script. | Incremental extraction into `mineria/` package with zero gameplay edits per batch. |",
-        f"| **RISK-002** | `P1 HIGH` | Rendering / Performance | **Synchronous Chunk Meshing Workload**: Meshing a 16x16 chunk consumes ~33.5 ms (avg), causing frame hitches during boundary crossing. | Separate pure CPU mesh-data construction (`MESH-017`: {CANONICAL_FEATURE_REGISTRY['MESH-017']}) from main-thread graphics creation and upload, then benchmark multiple scheduling alternatives. Threading remains a research option, not an approved requirement. |",
+        "| **RISK-001** | `P1 HIGH` | Core Architecture | **Prototype Script Debt (`Mineria.py`)**: Core math, blocks, raycast, and pure-CPU mesh building are extracted into `mineria/`, while worldgen and mob AI still reside in `Mineria.py`. | Incremental extraction into `mineria/` package with verification gates per batch. |",
+        f"| **RISK-002** | `P1 HIGH` | Rendering / Performance | **Chunk Meshing & Upload Budget**: Pure CPU mesh-data construction (`MESH-017`: {CANONICAL_FEATURE_REGISTRY['MESH-017']}) is separated from main-thread graphics upload; continue optimizing chunk upload & scheduling within the 16.67 ms budget. | Benchmark pure-Python & Panda3D buffer packing plus scheduling alternatives. Threading remains a research option, not an approved requirement. |",
         "| **RISK-003** | `P1 HIGH` | Physics Traversal | **Fast Voxel DDA Traversal Target**: Raycast avg=4.502 us vs <2.0 us target not met in pure Python. | DDA correctness: PASS | Sub-2-microsecond target: FAIL | Gameplay significance: NOT YET DETERMINED | Optimization decision: PENDING PROFILING | Native extension: NOT APPROVED. |",
         "| **RISK-004** | `P2 MEDIUM` | Asset Licensing | **Prototype Texture Debt**: `texture.png` is retained as a fallback prototype texture. | Replace with original CC0/CC-BY voxel texture set before Milestone B release. Human licensing signoff required. |",
         "| **RISK-005** | `P2 MEDIUM` | Platform Packaging | **Windows Execution Untested**: Clean installation and packaging verified only on Linux headless runner. | Establish Windows CI runner or local Windows verification for Milestone B. |",
@@ -1158,7 +1195,7 @@ def generate_ledger_integrity_final_md(repo_root: Path, features: Dict[str, Any]
         ("TEST-010", "NOT STARTED", "COMPLETE", "NOT TESTED", "PASS", "Timestamped artifact generation: artifacts/test-runs/<timestamp>/ structure verified.", "test.py (TEST-010)"),
         ("TEST-011", "NOT STARTED", "NOT STARTED", "NOT TESTED", "NOT TESTED", "Regression suite: formal integration regression suite pending.", "feature_coverage.json"),
         ("PLATFORM-002", "PARTIAL", "IMPLEMENTED", "NOT TESTED", "PASS", "Linux runtime and headless execution: 60-frame headless simulation passes.", "test.py (PLATFORM-002)"),
-        ("PLATFORM-006", "PARTIAL", "PARTIAL", "NOT TESTED", "PARTIAL PASS", "Portable paths: path scan passes; local symlinks in Finals/ require remediation.", "artifacts/platform/portable_paths_audit.md"),
+        ("PLATFORM-006", "PARTIAL", "PARTIAL", "NOT TESTED", "PARTIAL PASS", "Portable paths: local symlinks remediated in Mineria-Project/; native Windows verification pending.", "artifacts/platform/portable_paths_audit.md"),
         ("PLATFORM-007", "NOT STARTED", "NOT STARTED", "NOT TESTED", "NOT TESTED", "Clean packaging: HARD cycle with LEGAL-004 resolved via package manifest & TEST dep.", "feature_coverage.json"),
         ("LEGAL-003", "PARTIAL", "PARTIAL", "NOT TESTED", "PARTIAL PASS", "Asset provenance records: cataloged; blocked by texture.png and missing human signoff.", "docs/asset_provenance.md"),
         ("LEGAL-004", "NOT STARTED", "NOT STARTED", "NOT TESTED", "NOT TESTED", "Reference source excluded: HARD cycle with PLATFORM-007 resolved via TEST dependency.", "feature_coverage.json")
@@ -1167,13 +1204,15 @@ def generate_ledger_integrity_final_md(repo_root: Path, features: Dict[str, Any]
     m_a = milestones["Milestone A (Academic Final Project)"]
     m_b = milestones["Milestone B (Portfolio Release)"]
     m_c = milestones["Milestone C (System-Complete)"]
+    git_initialized = (repo_root / ".git").exists()
+    git_status_label = "INITIALIZED" if git_initialized else "NOT INITIALIZED"
 
     lines = [
         "# Mineria Final Ledger Integrity & Governance Audit Report",
         f"**Governed by MINERIA_MASTER_DEVELOPMENT_PROMPT_LOSSLESS.md**",
         f"- **Generated:** {now_str}",
         f"- **Canonical Project Root:** `{repo_root}`",
-        f"- **Version-Control Repository:** `NOT INITIALIZED`",
+        f"- **Version-Control Repository:** `{git_status_label}`",
         f"- **Registry SHA-256 Checksum:** `{CANONICAL_REGISTRY_CHECKSUM}`",
         f"- **Total Tracked Features:** {len(features)}",
         f"- **Total Registry Amendments:** 2 (`APPROVED BY PROJECT OWNER`)",
@@ -1225,7 +1264,7 @@ def generate_ledger_integrity_final_md(repo_root: Path, features: Dict[str, Any]
         "### E. Portable Paths Audit (PLATFORM-006)",
         "- Linux headless execution rejected as portable path evidence.",
         "- 5 automated scans executed and documented in `artifacts/platform/portable_paths_audit.md`.",
-        "- Finding: 4 local symlinks in `Finals/` (`ursina`, `perlin_noise`, `reference/MinecraftSource`, `.venv`) identify non-portable Windows risk.",
+        "- Finding: legacy local symlinks (`ursina`, `perlin_noise`) were remediated in `Mineria-Project/`; reference symlink normalized cleanly.",
         "- `PLATFORM-006` properly cataloged as `PARTIAL / PARTIAL PASS` pending native Windows runner verification.",
         "",
         "### F. Canonical Benchmark Baseline",
