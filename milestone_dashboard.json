@@ -1,0 +1,68 @@
+{
+  "generated_at": "2026-10-22T22:34:03.839496",
+  "canonical_project_root": "/home/seannd/Code/GrafKom",
+  "version_control_repository": "NOT INITIALIZED",
+  "meta": {
+    "total_features": 301,
+    "version": "0.2.0-dev.grafkom"
+  },
+  "milestones": {
+    "Milestone A (Academic Final Project)": {
+      "req_key": "academic_requirement",
+      "required_count": 183,
+      "pass_count": 19,
+      "partial_count": 70,
+      "blocked_count": 0,
+      "in_progress": 0,
+      "not_tested": 94,
+      "total_effort_pts": 998,
+      "completed_effort_pts": 224,
+      "health": "YELLOW",
+      "gate_status": "IN PROGRESS",
+      "decision": "IN PROGRESS (Prototype Stabilized; Modularizing Core)",
+      "pass_pct": 10.4,
+      "weighted_pct": 22.4
+    },
+    "Milestone B (Portfolio Release)": {
+      "req_key": "portfolio_requirement",
+      "required_count": 301,
+      "pass_count": 19,
+      "partial_count": 77,
+      "blocked_count": 0,
+      "in_progress": 0,
+      "not_tested": 205,
+      "total_effort_pts": 1871,
+      "completed_effort_pts": 248,
+      "health": "RED",
+      "gate_status": "BLOCKED",
+      "decision": "BLOCKED (Persistence, Inventory, Windows packaging)",
+      "pass_pct": 6.3,
+      "weighted_pct": 13.3
+    },
+    "Milestone C (System-Complete)": {
+      "req_key": "system_complete_requirement",
+      "required_count": 300,
+      "pass_count": 19,
+      "partial_count": 77,
+      "blocked_count": 0,
+      "in_progress": 0,
+      "not_tested": 204,
+      "total_effort_pts": 1866,
+      "completed_effort_pts": 248,
+      "health": "GRAY",
+      "gate_status": "NOT STARTED",
+      "decision": "NOT STARTED (Foundations in development)",
+      "pass_pct": 6.3,
+      "weighted_pct": 13.3
+    }
+  },
+  "category_counts": {
+    "READY NOW": 24,
+    "READY AFTER CURRENT WORK": 23,
+    "BLOCKED": 224,
+    "WAITING FOR ASSET": 0,
+    "WAITING FOR PLATFORM": 3,
+    "WAITING FOR HUMAN REVIEW": 6,
+    "DEFERRED": 4
+  }
+}

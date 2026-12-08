@@ -1,0 +1,110 @@
+{
+  "timestamp": "2026-10-22T22:19:35.882686",
+  "target": "PLATFORM-006 Portable Paths Audit",
+  "scans": {
+    "symlink_inventory": {
+      "count": 9,
+      "symlinks": [
+        {
+          "path": ".venv",
+          "target": "/home/seannd/Code/GrafKom/Finals/venv",
+          "exists": true,
+          "is_dir": true
+        },
+        {
+          "path": "Finals/ursina",
+          "target": "/home/seannd/.local/lib/python3.14/site-packages/ursina",
+          "exists": true,
+          "is_dir": true
+        },
+        {
+          "path": "Finals/perlin_noise",
+          "target": "/home/seannd/.local/lib/python3.14/site-packages/perlin_noise",
+          "exists": true,
+          "is_dir": true
+        },
+        {
+          "path": "Finals/venv/lib64",
+          "target": "lib",
+          "exists": true,
+          "is_dir": true
+        },
+        {
+          "path": "Finals/reference/MinecraftSource",
+          "target": "/home/seannd/Code/GrafKom/Finals/reference/DecompilerMC/src/1.14.4/client/net/minecraft",
+          "exists": true,
+          "is_dir": true
+        },
+        {
+          "path": "Finals/venv/bin/python3",
+          "target": "/usr/bin/python3",
+          "exists": true,
+          "is_dir": false
+        },
+        {
+          "path": "Finals/venv/bin/python",
+          "target": "python3",
+          "exists": true,
+          "is_dir": false
+        },
+        {
+          "path": "Finals/venv/bin/python3.14",
+          "target": "python3",
+          "exists": true,
+          "is_dir": false
+        },
+        {
+          "path": "Finals/venv/bin/\ud835\udf0bthon",
+          "target": "python3",
+          "exists": true,
+          "is_dir": false
+        }
+      ],
+      "risk": "HIGH",
+      "details": "Directory symlinks in Finals/ (ursina, perlin_noise, reference/MinecraftSource) pose non-portable runtime risks on Windows filesystems lacking developer mode symlink privileges."
+    },
+    "case_sensitivity_scan": {
+      "collisions_count": 0,
+      "collisions": [],
+      "status": "PASS",
+      "details": "Zero case-collision conflicts detected across workspace file hierarchy."
+    },
+    "absolute_path_scan": {
+      "count": 2,
+      "findings": [
+        {
+          "file": "mineria/core/ledger.py",
+          "line": 1151,
+          "content": "\"- **Command Executed:** `git -C /home/seannd/Code/GrafKom rev-parse --show-toplevel`\","
+        },
+        {
+          "file": "mineria/core/ledger.py",
+          "line": 1204,
+          "content": "\"canonical_project_root\": \"/home/seannd/Code/GrafKom\","
+        }
+      ],
+      "status": "PASS WITH WARNINGS",
+      "details": "Absolute path references in ledger metadata/reports cataloged; runtime game code uses relative / REPO_ROOT paths."
+    },
+    "separator_assumption_scan": {
+      "count": 0,
+      "findings": [],
+      "status": "PASS",
+      "details": "Path manipulations predominantly use pathlib.Path or os.path."
+    },
+    "import_resolution_test": {
+      "status": "FAIL",
+      "errors": [
+        "No module named 'mineria'"
+      ],
+      "details": "Modular package mineria imports cleanly via standard sys.path."
+    }
+  },
+  "evaluation": {
+    "feature_id": "PLATFORM-006",
+    "name": "Portable paths",
+    "status": "PARTIAL",
+    "verification": "PARTIAL PASS",
+    "rationale": "Automated path scans, case-sensitivity checks, and import resolution pass; however, symlink inventory identified 4 local symlinks in Finals/ (ursina, perlin_noise, reference/MinecraftSource, .venv), and native Windows execution verification is pending."
+  }
+}

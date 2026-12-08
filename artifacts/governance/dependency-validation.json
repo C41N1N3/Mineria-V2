@@ -1,0 +1,115 @@
+{
+  "timestamp": "2026-10-22T22:34:03.842466",
+  "overall_status": "PASS WITH WARNINGS",
+  "total_features": 303,
+  "registry_checksum": "4ae97cee4e5928df362d8e7823d61c4c700852755b10a1088f9a087fae4eba82",
+  "registry_checksum_verified": true,
+  "hard_dependency_cycles_count": 0,
+  "hard_dependency_cycles": [],
+  "missing_dependencies_count": 0,
+  "missing_dependencies": {},
+  "self_dependencies": [],
+  "unknown_feature_ids_count": 0,
+  "unknown_feature_ids": [],
+  "semantic_mismatches_count": 0,
+  "semantic_mismatches": [],
+  "invalid_milestone_requirements_count": 0,
+  "invalid_priorities_count": 0,
+  "unapproved_technical_decisions_count": 0,
+  "unapproved_technical_decisions": [],
+  "status_verification_violations_count": 0,
+  "status_verification_violations": [],
+  "priority_inversions_count": 15,
+  "priority_inversions": [
+    {
+      "feature": "GEN-019",
+      "feature_priority": "P1 HIGH",
+      "dependency": "GEN-017",
+      "dependency_priority": "P2 MEDIUM"
+    },
+    {
+      "feature": "GEN-019",
+      "feature_priority": "P1 HIGH",
+      "dependency": "GEN-018",
+      "dependency_priority": "P2 MEDIUM"
+    },
+    {
+      "feature": "GEN-020",
+      "feature_priority": "P1 HIGH",
+      "dependency": "GEN-007",
+      "dependency_priority": "P2 MEDIUM"
+    },
+    {
+      "feature": "GEN-020",
+      "feature_priority": "P1 HIGH",
+      "dependency": "GEN-013",
+      "dependency_priority": "P2 MEDIUM"
+    },
+    {
+      "feature": "GEN-020",
+      "feature_priority": "P1 HIGH",
+      "dependency": "GEN-015",
+      "dependency_priority": "P2 MEDIUM"
+    },
+    {
+      "feature": "CULL-004",
+      "feature_priority": "P1 HIGH",
+      "dependency": "CULL-003",
+      "dependency_priority": "P2 MEDIUM"
+    },
+    {
+      "feature": "AI-001",
+      "feature_priority": "P1 HIGH",
+      "dependency": "REG-004",
+      "dependency_priority": "P2 MEDIUM"
+    },
+    {
+      "feature": "AI-008",
+      "feature_priority": "P1 HIGH",
+      "dependency": "REG-004",
+      "dependency_priority": "P2 MEDIUM"
+    },
+    {
+      "feature": "LOOT-003",
+      "feature_priority": "P1 HIGH",
+      "dependency": "LOOT-001",
+      "dependency_priority": "P2 MEDIUM"
+    },
+    {
+      "feature": "LOOT-004",
+      "feature_priority": "P1 HIGH",
+      "dependency": "LOOT-001",
+      "dependency_priority": "P2 MEDIUM"
+    },
+    {
+      "feature": "SAVE-006",
+      "feature_priority": "P0 CRITICAL",
+      "dependency": "SAVE-001",
+      "dependency_priority": "P1 HIGH"
+    },
+    {
+      "feature": "SAVE-006",
+      "feature_priority": "P0 CRITICAL",
+      "dependency": "SAVE-002",
+      "dependency_priority": "P1 HIGH"
+    },
+    {
+      "feature": "AUDIO-002",
+      "feature_priority": "P1 HIGH",
+      "dependency": "AUDIO-001",
+      "dependency_priority": "P2 MEDIUM"
+    },
+    {
+      "feature": "AUDIO-011",
+      "feature_priority": "P1 HIGH",
+      "dependency": "AUDIO-001",
+      "dependency_priority": "P2 MEDIUM"
+    },
+    {
+      "feature": "UI-008",
+      "feature_priority": "P1 HIGH",
+      "dependency": "UI-007",
+      "dependency_priority": "P2 MEDIUM"
+    }
+  ]
+}

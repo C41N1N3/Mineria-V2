@@ -1,0 +1,45 @@
+# Bytecode and build caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Cleanroom & licensing exclusions (LEGAL-004, LEGAL-005)
+reference/
+reference.txt
+texture.png
+
+# Local context dumps & reference-extraction scripts
+Mineria-context/
+Mineria-*tree.txt
+Mineria-source-files.txt
+make-mineria-context.sh
+make-selected-references.sh
+generate-reference-metadata.sh
+
+# Ephemeral test runs & legacy debug screenshots
+artifacts/test-runs/
+canonical_*.jpg
+debug_*.png
+engine_verified*.jpg
+final_verified*
+fixed_render*.jpg
+quad_test*.jpg
+test_render*.jpg
+winding_test*.jpg
+
+# IDE & OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
