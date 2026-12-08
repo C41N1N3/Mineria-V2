@@ -31,6 +31,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from mineria.rendering.mesh_builder import (
+    build_chunk_mesh_buffers,
     build_chunk_mesh_data,
     FACE_NORMALS,
 )
@@ -387,6 +388,58 @@ class TestMeshBuilder(unittest.TestCase):
         self.assertEqual(extracted_mesh.triangles, tuple(leg_tris))
         self.assertEqual(extracted_mesh.uvs, tuple(leg_uvs))
         self.assertEqual(extracted_mesh.colors, tuple(leg_colors))
+
+    def test_15_packed_buffer_matches_mesh_data(self):
+        """15. Packed GPU vertex buffer matches ChunkMeshData vertices, colors, UVs, and indices."""
+        world = {}
+        for x in range(16):
+            for z in range(16):
+                world[(x, -8, z)] = 'bedrock'
+                for y in range(-7, 0):
+                    world[(x, y, z)] = 'stone'
+                world[(x, 0, z)] = 'dirt'
+                world[(x, 1, z)] = 'grass'
+        for x in range(4, 12):
+            for z in range(4, 12):
+                world[(x, 2, z)] = 'grass'
+                world[(x, 1, z)] = 'dirt'
+
+        blocks = sorted(world.keys(), key=lambda p: (p[1], p[0], p[2]))
+        mesh_data = build_chunk_mesh_data(0, 0, world, chunk_blocks=blocks, deterministic_sort=True)
+        packed = build_chunk_mesh_buffers(0, 0, world, chunk_blocks=blocks, deterministic_sort=True)
+
+        self.assertEqual(packed.visible_face_count, mesh_data.visible_face_count)
+        self.assertEqual(packed.vertex_count, mesh_data.vertex_count)
+        self.assertEqual(len(packed.vertex_view), mesh_data.vertex_count)
+
+        vbuf = packed.vertex_buffer
+        for i in range(packed.vertex_count):
+            off = i * 9
+            vx, vy, vz = mesh_data.vertices[i]
+            r, g, b, a = mesh_data.colors[i]
+            u, v = mesh_data.uvs[i]
+            self.assertEqual(packed.vertex_view[i], (vbuf[off], vbuf[off + 1], vbuf[off + 2]))
+            self.assertAlmostEqual(vbuf[off], vx, places=5)
+            self.assertAlmostEqual(vbuf[off + 1], vy, places=5)
+            self.assertAlmostEqual(vbuf[off + 2], vz, places=5)
+            self.assertAlmostEqual(vbuf[off + 3], r, places=5)
+            self.assertAlmostEqual(vbuf[off + 4], g, places=5)
+            self.assertAlmostEqual(vbuf[off + 5], b, places=5)
+            self.assertAlmostEqual(vbuf[off + 6], a, places=5)
+            self.assertAlmostEqual(vbuf[off + 7], u, places=5)
+            self.assertAlmostEqual(vbuf[off + 8], v, places=5)
+
+        expected_flat_indices = [idx for tri in mesh_data.triangles for idx in tri]
+        self.assertEqual(list(packed.indices), expected_flat_indices)
+
+        # Regression guard: growing index capacity while an earlier memoryview is alive must not BufferError
+        small = build_chunk_mesh_buffers(0, 0, {(0, 0, 0): 'stone'}, chunk_blocks=[(0, 0, 0)])
+        held_view = small.indices
+        large_world = {(x, y, z): 'stone' for x in range(16) for y in range(20) for z in range(16) if (x + y + z) % 2 == 0}
+        large = build_chunk_mesh_buffers(0, 0, large_world)
+        self.assertEqual(len(held_view), 6 * 6)
+        self.assertGreater(large.visible_face_count, 4096)
+        self.assertEqual(len(large.indices), large.visible_face_count * 6)
 
 
 if __name__ == '__main__':

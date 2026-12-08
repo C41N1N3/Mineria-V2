@@ -10,7 +10,6 @@ if str(PROJECT_DIR) not in sys.path:
 
 from dataclasses import dataclass
 from ursina import *
-from perlin_noise import PerlinNoise
 import random
 import math
 import time
@@ -24,10 +23,11 @@ from mineria.blocks.registry import (
     get_face_uvs,
 )
 from mineria.world.coordinates import CHUNK_SIZE, get_chunk_coord
+from mineria.world.noise import FastPerlin2D
 from mineria.physics.raycast import voxel_raycast, set_default_world
 from mineria.entities.combat import calculate_damage_mitigation, calculate_knockback
 from mineria.core.logger import get_logger
-from mineria.rendering.mesh_builder import build_chunk_mesh_data
+from mineria.rendering.mesh_builder import build_chunk_mesh_buffers
 
 logger = get_logger("engine")
 
@@ -62,9 +62,9 @@ chunk_build_queue = []  # Time-sliced queue for background chunk generation
 queued_chunk_set = set()
 
 seed_val = random.randint(1000, 99999)
-noise_base = PerlinNoise(octaves=2, seed=seed_val)
-noise_detail = PerlinNoise(octaves=4, seed=seed_val + 1)
-tree_noise = PerlinNoise(octaves=2, seed=seed_val + 2)
+noise_base = FastPerlin2D(octaves=2, seed=seed_val)
+noise_detail = FastPerlin2D(octaves=4, seed=seed_val + 1)
+tree_noise = FastPerlin2D(octaves=2, seed=seed_val + 2)
 
 def set_block(x, y, z, block):
     world[(x, y, z)] = block
@@ -86,8 +86,8 @@ def get_terrain_height(x, z):
     key = (x, z)
     h = _terrain_height_cache.get(key)
     if h is None:
-        base_h = noise_base([x / 48, z / 48]) * 8
-        detail_h = noise_detail([x / 18, z / 18]) * 3
+        base_h = noise_base.noise2d(x / 48.0, z / 48.0) * 8
+        detail_h = noise_detail.noise2d(x / 18.0, z / 18.0) * 3
         h = math.floor(base_h + detail_h) + 6
         _terrain_height_cache[key] = h
     return h
@@ -143,9 +143,9 @@ def generate_chunk_data(cx, cz):
                     w[pos] = 'stone'
                 c_add(pos)
             
-            # Oak trees
+            # Oak trees (sample cell center so 2-octave lattice corners never zero out on x%6==0)
             if x % 6 == 0 and z % 6 == 0:
-                if t_noise([x / 12, z / 12]) > 0.16:
+                if t_noise.noise2d((x + 3.0) / 12.0, (z + 3.0) / 12.0) > 0.16:
                     trunk_height = 4
                     for th in range(1, trunk_height + 1):
                         pos = (x, h + th, z); w[pos] = 'wood'; c_add(pos)
@@ -179,8 +179,8 @@ class Chunk:
         
     def build_mesh(self):
         """
-        Synthesizes chunk mesh via extracted pure CPU mesh-data builder (MESH-017).
-        Decouples geometry calculation from Panda3D/Ursina GPU upload.
+        Synthesizes chunk mesh via packed pure CPU vertex buffer builder (MESH-017).
+        Eliminates intermediate tuple/Color/Vec unpacking before Panda3D GPU upload.
         """
         blocks_in_chunk = chunk_blocks.get((self.cx, self.cz), set())
         if not blocks_in_chunk:
@@ -189,14 +189,16 @@ class Chunk:
             self.has_mesh = False
             return
 
-        mesh_data = build_chunk_mesh_data(self.cx, self.cz, world, chunk_blocks=blocks_in_chunk)
-        if not mesh_data.is_empty:
+        packed = build_chunk_mesh_buffers(self.cx, self.cz, world, chunk_blocks=blocks_in_chunk)
+        if not packed.is_empty:
             new_mesh = Mesh(
-                vertices=mesh_data.vertices,
-                triangles=mesh_data.triangles,
-                uvs=mesh_data.uvs,
-                colors=mesh_data.colors,
+                vertices=packed.vertex_view,
+                triangles=packed.indices,
+                vertex_buffer=packed.vertex_buffer,
+                vertex_buffer_length=packed.vertex_count,
+                vertex_buffer_format='p3f,c4f,t2f',
                 mode='triangle',
+                static=True,
             )
             self.entity.model = new_mesh
             self.entity.texture = atlas
