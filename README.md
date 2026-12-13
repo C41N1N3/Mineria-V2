@@ -1,4 +1,4 @@
-# Mineria (`v0.2.0-dev.grafkom`)
+# Mineria (`v0.2.0-dev`)
 
 A 3D voxel sandbox and action-survival hybrid combining **Minecraft Java 1.14.4**-style chunked voxel worlds with **Terraria 1.4.0.5**-inspired melee combat, knockback physics, and enemy AI in **Python / Ursina / Panda3D**.
 
