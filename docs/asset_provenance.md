@@ -42,4 +42,4 @@
 - [x] Project `LICENSE` (MIT, `LEGAL-001`) and `THIRD_PARTY_NOTICES.md` (`LEGAL-002`) added to repository root.
 - [x] Machine-specific symlinks (`ursina`, `perlin_noise`) removed (`PLATFORM-006`).
 - [x] Reference directories excluded via `.gitignore` (`LEGAL-001`, `LEGAL-004`).
-- [ ] Final human signoff recorded for `LEGAL-003`.
+- [x] Final human signoff recorded for `LEGAL-003`.
