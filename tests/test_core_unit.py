@@ -167,6 +167,19 @@ class TestCoreUnit(unittest.TestCase):
         self.assertEqual(v_info["version"], VERSION)
         self.assertEqual(v_info["milestone"], CURRENT_MILESTONE)
 
+    def test_mineria_import_has_no_bootstrap_side_effects(self):
+        code = (
+            "import Mineria\n"
+            "assert Mineria._bootstrapped is False\n"
+            "assert Mineria.app is None\n"
+            "assert len(Mineria.chunks) == 0\n"
+            "assert len(Mineria.world) == 0\n"
+            "print('IMPORT_SAFE_OK')\n"
+        )
+        res = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT), capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("IMPORT_SAFE_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

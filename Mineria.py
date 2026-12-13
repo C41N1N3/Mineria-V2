@@ -32,17 +32,9 @@ from mineria.rendering.mesh_builder import build_chunk_mesh_from_storage
 
 logger = get_logger("engine")
 
-app = Ursina()
-application.asset_folder = PROJECT_DIR
-
-# ---------------------------------------------------------
-# 1. Texture Atlas & Minecraft Block Registry
-# ---------------------------------------------------------
-atlas = load_texture('mineria_atlas.png')
-if atlas:
-    atlas.filtering = False
-else:
-    logger.error("Primary texture atlas 'mineria_atlas.png' could not be loaded.")
+_bootstrapped = False
+app = None
+atlas = None
 
 selected_block_idx = 0
 
@@ -361,7 +353,7 @@ _rendered_chunk_count = 0
 def update_frustum_culling(force=True):
     """Camera View-Frustum Culling: disables rendering for chunks outside render distance or the player camera FOV."""
     global _last_cull_state, _rendered_chunk_count
-    if 'player' not in globals() or not hasattr(camera, 'world_position'):
+    if player is None or not hasattr(camera, 'world_position'):
         return
         
     curr_cx, curr_cz = get_chunk_coord(player.x, player.z)
@@ -418,7 +410,7 @@ def update_active_chunks():
     Newly discovered horizon chunks are pushed to a background streaming queue (0ms hitch).
     """
     global player_chunk
-    curr_cx, curr_cz = get_chunk_coord(player.x, player.z) if 'player' in globals() else (0, 0)
+    curr_cx, curr_cz = get_chunk_coord(player.x, player.z) if player is not None else (0, 0)
     player_chunk = (curr_cx, curr_cz)
     
     newly_needed = []
@@ -446,7 +438,7 @@ chunk_stream_cooldown = 0
 def process_chunk_queue(max_per_frame=1):
     """Time-sliced chunk builder: smoothly paces chunk generation across frames to ensure smooth 60 FPS."""
     global chunk_build_queue, queued_chunk_set, chunk_stream_cooldown, _last_cull_state
-    if not chunk_build_queue or 'player' not in globals():
+    if not chunk_build_queue or player is None:
         return
         
     chunk_stream_cooldown += 1
@@ -528,14 +520,14 @@ class TerrariaDrop(Entity):
             self._despawn()
             return
 
-        if 'player' in globals() and distance(self.position, player.position) > 42.0:
+        if player is not None and distance(self.position, player.position) > 42.0:
             self._despawn()
             return
 
         self.rotation_y += 120 * dt
         self.y = self.base_y + math.sin(self.age * 4.0) * 0.1
 
-        if 'player' in globals() and distance(self.position, player.position) < 1.6:
+        if player is not None and distance(self.position, player.position) < 1.6:
             FloatingCombatText(f"+1 {self.item_name}", player.position + Vec3(0, 1.8, 0), color.lime, scale=1.3)
             self._despawn()
 
@@ -739,7 +731,7 @@ class Slime(TerrariaMob):
         self.is_jumping = False
         
     def update(self):
-        if self.is_dead or 'player' not in globals():
+        if self.is_dead or player is None:
             return
             
         dt = min(time.dt, 0.05)
@@ -812,7 +804,7 @@ class DemonEye(TerrariaMob):
         self.hover_angle = random.uniform(0, math.pi * 2)
         
     def update(self):
-        if self.is_dead or 'player' not in globals():
+        if self.is_dead or player is None:
             return
             
         dt = min(time.dt, 0.05)
@@ -869,7 +861,7 @@ class Zombie(TerrariaMob):
         self.step_timer = 0.0
         
     def update(self):
-        if self.is_dead or 'player' not in globals():
+        if self.is_dead or player is None:
             return
             
         dt = min(time.dt, 0.05)
@@ -919,26 +911,18 @@ player_hp = 100
 player_defense = 4
 player_iframe_timer = 0.0
 
-hurt_vignette = Entity(parent=camera.ui, model='quad', color=color.clear, scale=(2, 2), enabled=False)
-
-# Terraria Hearts Display: 5 retro red hearts with dark borders and specular highlight
+hurt_vignette = None
 hearts_fg = []
-for i in range(5):
-    h_pos = window.top_right + Vec2(-0.32 + i * 0.045, -0.07)
-    h_bg = Entity(parent=camera.ui, model='quad', color=color.black90, scale=(0.036, 0.036), position=h_pos)
-    h_fg = Entity(parent=h_bg, model='quad', color=color.red, scale=(0.82, 0.82), z=-0.01)
-    Entity(parent=h_fg, model='quad', color=color.white, scale=(0.28, 0.28), position=(-0.24, 0.24, -0.01))
-    hearts_fg.append(h_fg)
 
 def update_hearts_hud():
-    for i in range(5):
+    for i, fg in enumerate(hearts_fg):
         hp_threshold = (i + 1) * 20
         if player_hp >= hp_threshold:
-            hearts_fg[i].color = color.red
+            fg.color = color.red
         elif player_hp > (i * 20):
-            hearts_fg[i].color = color.orange
+            fg.color = color.orange
         else:
-            hearts_fg[i].color = color.dark_gray
+            fg.color = color.dark_gray
 
 def damage_player(raw_damage, kb_direction):
     global player_hp, player_iframe_timer
@@ -988,15 +972,7 @@ time_of_day = 0.25
 day_cycle_speed = 0.005
 
 sky_color_day = rgb255(135, 206, 235)
-sky_box = Sky(texture=None, color=sky_color_day)
-scene.fog_color = sky_color_day
-scene.fog_density = (45, 85)
-window.color = sky_color_day
-
-# Atmospheric directional lighting & ambient fill (shadows=False to prevent edge acne & shadow distortion)
-DirectionalLight(parent=scene, rotation=(45, -45, 0), color=color.rgba(0.85, 0.85, 0.85, 1), shadows=False)
-AmbientLight(parent=scene, color=color.rgba(0.55, 0.55, 0.55, 1))
-
+sky_box = None
 _last_sky_rgb = None
 _last_time_hud_text = ""
 
@@ -1038,7 +1014,7 @@ def update_mob_spawner():
     global spawn_cooldown
     dt = min(time.dt, 0.05)
     spawn_cooldown -= dt
-    if spawn_cooldown > 0 or 'player' not in globals():
+    if spawn_cooldown > 0 or player is None:
         return
     spawn_cooldown = 4.0
     
@@ -1233,7 +1209,7 @@ def can_place_block_at(place_pos, player_controller=None):
     """Return True if place_pos is unoccupied and does not overlap the player's AABB."""
     if place_pos in world:
         return False
-    p = player_controller if player_controller is not None else globals().get('player')
+    p = player_controller if player_controller is not None else player
     if p is None:
         return True
     bx, by, bz = place_pos
@@ -1261,32 +1237,14 @@ def find_safe_spawn(start_x=0, start_z=0, max_attempts=64):
     return sx, sy, sz
 
 
-logger.info("Initializing dynamic Minecraft world + Terraria entities...")
-for cz in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
-    for cx in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
-        generate_chunk_data(cx, cz)
-
-# Safe surface spawn calculation
-spawn_x, surface_y, spawn_z = find_safe_spawn(0, 0)
-
-# Pre-build meshes around spawn BEFORE instantiating player controller
-for dz in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
-    for dx in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
-        coord = (dx, dz)
-        c = Chunk(coord[0], coord[1])
-        chunks[coord] = c
-        c.build_mesh()
-
-player = VoxelPlayerController(position=Vec3(spawn_x, surface_y + 0.5, spawn_z))
-last_cx, last_cz = get_chunk_coord(player.x, player.z)
-player_chunk = (last_cx, last_cz)
-update_frustum_culling()
-
-# Slimes safely grounded at terrain elevation
-s1_y = get_terrain_height(spawn_x + 7, spawn_z + 5)
-Slime(is_green=False, position=Vec3(spawn_x + 7, s1_y + 1.0, spawn_z + 5))
-s2_y = get_terrain_height(spawn_x - 8, spawn_z + 6)
-Slime(is_green=True, position=Vec3(spawn_x - 8, s2_y + 1.0, spawn_z + 6))
+player = None
+last_cx = 0
+last_cz = 0
+held_item = None
+hud_text = None
+coord_text = None
+time_hud = None
+held_item_mesh_cache = {}
 
 _CUBE_FACES = (
     ('top',    'top',    (Vec3(-0.5,  0.5, -0.5), Vec3( 0.5,  0.5, -0.5), Vec3( 0.5,  0.5,  0.5), Vec3(-0.5,  0.5,  0.5))),
@@ -1311,25 +1269,16 @@ def make_cube_mesh(tex_data):
         idx += 4
     return Mesh(vertices=verts, triangles=tris, uvs=uvs, colors=colors, mode='triangle')
 
-held_item = Entity(
-    parent=camera.ui,
-    texture=atlas,
-    position=Vec2(0.6, -0.4),
-    rotation=Vec3(15, -30, 10),
-    scale=0.18,
-    double_sided=False
-)
-
-held_item_mesh_cache = {}
-
 def update_held_item():
     current_name = BLOCK_LIST[selected_block_idx]
-    hud_text.text = f"Selected: {current_name.upper()}"
+    if hud_text is not None:
+        hud_text.text = f"Selected: {current_name.upper()}"
     if current_name not in held_item_mesh_cache:
         tex_data = BLOCK_TEXTURES.get(current_name, BLOCK_TEXTURES['stone'])
         held_item_mesh_cache[current_name] = make_cube_mesh(tex_data)
-    held_item.model = held_item_mesh_cache[current_name]
-    held_item.texture = atlas
+    if held_item is not None:
+        held_item.model = held_item_mesh_cache[current_name]
+        held_item.texture = atlas
 
 def arm_swing():
     held_item.position = Vec2(0.55, -0.35)
@@ -1443,24 +1392,118 @@ def input(key):
                 rebuild_chunks_around(place_pos)
 
 # ---------------------------------------------------------
-# 9. UI & HUD Overlay
+# 9. UI & Runtime Bootstrap
 # ---------------------------------------------------------
-window.fps_counter.enabled = True
-window.title = "Mineria: Minecraft World + Terraria Entities"
-window.borderless = False
 
-Text(text="MINERIA", position=window.top_left + Vec2(0.04, -0.04), scale=1.8, color=color.white)
-hud_text = Text(text="", position=window.top_left + Vec2(0.04, -0.09), scale=1.2, color=color.yellow)
-coord_text = Text(text="", position=window.top_left + Vec2(0.04, -0.14), scale=1.0, color=color.azure)
-time_hud = Text(text="", position=window.top_left + Vec2(0.04, -0.19), scale=1.0, color=color.light_gray)
+def _init_hud_and_atmosphere() -> None:
+    """Create skybox, lighting, HUD overlays, health hearts, and held item viewmodel."""
+    global hurt_vignette, sky_box, held_item, hud_text, coord_text, time_hud
+    global _last_sky_rgb, _last_time_hud_text, _last_coord_text
 
-Text(text="Terraria Health:", position=window.top_right + Vec2(-0.32, -0.035), scale=1.0, color=color.white)
-Text(text="1-9: Select Block | Left Click: Attack / Mine | Right Click: Place", position=window.bottom_left + Vec2(0.04, 0.04), scale=0.9, color=color.light_gray)
-Text(text="ESC: Quit", position=window.bottom_left + Vec2(0.04, 0.08), scale=0.8, color=color.dark_gray)
+    _last_sky_rgb = None
+    _last_time_hud_text = ""
+    _last_coord_text = ""
 
-update_held_item()
-update_hearts_hud()
+    hurt_vignette = Entity(parent=camera.ui, model='quad', color=color.clear, scale=(2, 2), enabled=False)
 
-if __name__ == '__main__':
+    hearts_fg.clear()
+    for i in range(5):
+        h_pos = window.top_right + Vec2(-0.32 + i * 0.045, -0.07)
+        h_bg = Entity(parent=camera.ui, model='quad', color=color.black90, scale=(0.036, 0.036), position=h_pos)
+        h_fg = Entity(parent=h_bg, model='quad', color=color.red, scale=(0.82, 0.82), z=-0.01)
+        Entity(parent=h_fg, model='quad', color=color.white, scale=(0.28, 0.28), position=(-0.24, 0.24, -0.01))
+        hearts_fg.append(h_fg)
+
+    sky_box = Sky(texture=None, color=sky_color_day)
+    scene.fog_color = sky_color_day
+    scene.fog_density = (45, 85)
+    window.color = sky_color_day
+
+    # Atmospheric directional lighting & ambient fill (shadows=False to prevent edge acne & shadow distortion)
+    DirectionalLight(parent=scene, rotation=(45, -45, 0), color=color.rgba(0.85, 0.85, 0.85, 1), shadows=False)
+    AmbientLight(parent=scene, color=color.rgba(0.55, 0.55, 0.55, 1))
+
+    held_item = Entity(
+        parent=camera.ui,
+        texture=atlas,
+        position=Vec2(0.6, -0.4),
+        rotation=Vec3(15, -30, 10),
+        scale=0.18,
+        double_sided=False,
+    )
+
+    window.fps_counter.enabled = True
+    window.title = "Mineria: Minecraft World + Terraria Entities"
+    window.borderless = False
+
+    Text(text="MINERIA", position=window.top_left + Vec2(0.04, -0.04), scale=1.8, color=color.white)
+    hud_text = Text(text="", position=window.top_left + Vec2(0.04, -0.09), scale=1.2, color=color.yellow)
+    coord_text = Text(text="", position=window.top_left + Vec2(0.04, -0.14), scale=1.0, color=color.azure)
+    time_hud = Text(text="", position=window.top_left + Vec2(0.04, -0.19), scale=1.0, color=color.light_gray)
+
+    Text(text="Terraria Health:", position=window.top_right + Vec2(-0.32, -0.035), scale=1.0, color=color.white)
+    Text(text="1-9: Select Block | Left Click: Attack / Mine | Right Click: Place", position=window.bottom_left + Vec2(0.04, 0.04), scale=0.9, color=color.light_gray)
+    Text(text="ESC: Quit", position=window.bottom_left + Vec2(0.04, 0.08), scale=0.8, color=color.dark_gray)
+
+
+def _init_initial_world() -> None:
+    """Generate starting chunks around origin, spawn player controller, and spawn initial slimes."""
+    global player, last_cx, last_cz, player_chunk
+
+    for cz in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
+        for cx in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
+            generate_chunk_data(cx, cz)
+
+    spawn_x, surface_y, spawn_z = find_safe_spawn(0, 0)
+
+    for dz in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
+        for dx in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
+            coord = (dx, dz)
+            c = Chunk(coord[0], coord[1])
+            chunks[coord] = c
+            c.build_mesh()
+
+    player = VoxelPlayerController(position=Vec3(spawn_x, surface_y + 0.5, spawn_z))
+    last_cx, last_cz = get_chunk_coord(player.x, player.z)
+    player_chunk = (last_cx, last_cz)
+    update_frustum_culling()
+
+    s1_y = get_terrain_height(spawn_x + 7, spawn_z + 5)
+    Slime(is_green=False, position=Vec3(spawn_x + 7, s1_y + 1.0, spawn_z + 5))
+    s2_y = get_terrain_height(spawn_x - 8, spawn_z + 6)
+    Slime(is_green=True, position=Vec3(spawn_x - 8, s2_y + 1.0, spawn_z + 6))
+
+    update_held_item()
+    update_hearts_hud()
+
+
+def bootstrap() -> None:
+    """Initialize the Ursina runtime, atmosphere, HUD, and starting world once."""
+    global _bootstrapped, app, atlas
+    if _bootstrapped:
+        return
+
+    app = Ursina()
+    application.asset_folder = PROJECT_DIR
+
+    atlas = load_texture('mineria_atlas.png')
+    if atlas:
+        atlas.filtering = False
+    else:
+        logger.error("Primary texture atlas 'mineria_atlas.png' could not be loaded.")
+
+    logger.info("Initializing dynamic Minecraft world + Terraria entities...")
+    _init_hud_and_atmosphere()
+    _init_initial_world()
+    _bootstrapped = True
+
+
+def main() -> None:
+    """Bootstrap engine subsystems and start the interactive Ursina main loop."""
+    bootstrap()
     logger.info("Mineria Engine loaded! Minecraft generation + Terraria entities running.")
     app.run()
+
+
+if __name__ == '__main__':
+    main()

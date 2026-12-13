@@ -233,9 +233,16 @@ class TestCollector:
         return fail_count == 0
 
 
+def _load_engine():
+    """Import Mineria and ensure idempotent runtime bootstrap has completed."""
+    import Mineria
+    Mineria.bootstrap()
+    return Mineria
+
+
 def run_unit_tests(tc: TestCollector):
     print("\n=== Running Unit Tests ===")
-    import Mineria
+    Mineria = _load_engine()
     from mineria.entities.combat import calculate_damage_mitigation, calculate_knockback
     from mineria.blocks.registry import BLOCK_PROPERTIES, BLOCK_LIST
     from mineria.world.coordinates import chunk_to_world_bounds, world_to_local_coord, get_neighbor_chunk_coords
@@ -460,7 +467,7 @@ def run_unit_tests(tc: TestCollector):
 
 def run_worldgen_tests(tc: TestCollector):
     print("\n=== Running World Generation Tests ===")
-    import Mineria
+    Mineria = _load_engine()
     from perlin_noise import PerlinNoise
 
     def _test_gen_001():
@@ -512,7 +519,7 @@ def run_worldgen_tests(tc: TestCollector):
 
 def run_render_tests(tc: TestCollector):
     print("\n=== Running Render & Culling Tests ===")
-    import Mineria
+    Mineria = _load_engine()
 
     def _test_mesh_002():
         test_chunk = Mineria.Chunk(999, 999)
@@ -601,7 +608,7 @@ def run_render_tests(tc: TestCollector):
 
 def run_collision_tests(tc: TestCollector):
     print("\n=== Running Collision & Physics Tests ===")
-    import Mineria
+    Mineria = _load_engine()
 
     p = Mineria.player
 
@@ -646,7 +653,7 @@ def run_collision_tests(tc: TestCollector):
 
 def run_integration_tests(tc: TestCollector):
     print("\n=== Running Interaction & Integration Tests ===")
-    import Mineria
+    Mineria = _load_engine()
 
     def _test_ray_003():
         probe_coords = [(0, 6, 0), (0, 7, 0), (0, 8, 0)]
@@ -712,7 +719,7 @@ def run_persistence_tests(tc: TestCollector):
 
 def run_benchmarks(tc: TestCollector):
     print("\n=== Running Benchmark Instrumentation ===")
-    import Mineria
+    Mineria = _load_engine()
     
     # Benchmark 1: Voxel DDA Raycast throughput
     raycast_times_us = []
@@ -769,7 +776,7 @@ def run_benchmarks(tc: TestCollector):
 
 def run_smoke_test(tc: TestCollector):
     print("\n=== Running Engine Smoke Test ===")
-    import Mineria
+    Mineria = _load_engine()
 
     def _test_platform_002():
         for _ in range(60):
