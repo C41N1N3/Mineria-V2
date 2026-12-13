@@ -6,7 +6,8 @@ Stores per-chunk voxel occupancy as flat uint8 palette IDs in a bytearray(16384)
 with vertical sparse bounds tracking and overflow dict fallback outside [-16, 48).
 """
 
-from typing import Dict, List, Optional, Tuple
+from collections.abc import Mapping
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from mineria.blocks.registry import BLOCK_TEXTURES
 
@@ -145,3 +146,80 @@ class ChunkStore:
 
     def pop_column(self, cx: int, cz: int) -> None:
         self.columns.pop((cx, cz), None)
+
+    def iter_column_coords(self, cx: int, cz: int) -> Iterator[Tuple[int, int, int]]:
+        """Yields (x, y, z) world coordinates for all non-air blocks in chunk (cx, cz)."""
+        col = self.columns.get((cx, cz))
+        if col is None:
+            return
+        if col.non_empty_count > 0:
+            blocks = col.blocks
+            wx_base = cx << 4
+            wz_base = cz << 4
+            for y_idx in range(max(0, col.min_y_idx), min(CHUNK_HEIGHT, col.max_y_idx + 1)):
+                y_off = y_idx << 8
+                if blocks.count(b'\x00', y_off, y_off + 256) == 256:
+                    continue
+                wy = y_idx + CHUNK_MIN_Y
+                for lz in range(CHUNK_SIZE):
+                    wz = wz_base + lz
+                    yz_off = y_off | (lz << 4)
+                    for lx in range(CHUNK_SIZE):
+                        if blocks[yz_off | lx]:
+                            yield (wx_base + lx, wy, wz)
+        for pos in col.overflow:
+            yield pos
+
+
+class WorldView(Mapping):
+    """Read-only Mapping adapter exposing ChunkStore as a (x, y, z) -> block_name mapping."""
+
+    __slots__ = ("_store",)
+
+    def __init__(self, store: ChunkStore) -> None:
+        self._store = store
+
+    def __contains__(self, pos: object) -> bool:
+        if not isinstance(pos, tuple) or len(pos) != 3:
+            return False
+        return self._store.get_block_id(pos[0], pos[1], pos[2]) != AIR_ID
+
+    def __getitem__(self, pos: Tuple[int, int, int]) -> str:
+        name = self._store.get_block_name(pos[0], pos[1], pos[2])
+        if name is None:
+            raise KeyError(pos)
+        return name
+
+    def get(self, pos: Tuple[int, int, int], default: Optional[str] = None) -> Optional[str]:
+        name = self._store.get_block_name(pos[0], pos[1], pos[2])
+        return default if name is None else name
+
+    def __len__(self) -> int:
+        return sum(col.non_empty_count + len(col.overflow) for col in self._store.columns.values())
+
+    def __iter__(self) -> Iterator[Tuple[int, int, int]]:
+        for cx, cz in list(self._store.columns.keys()):
+            yield from self._store.iter_column_coords(cx, cz)
+
+    def items(self):
+        id_to_block = ID_TO_BLOCK
+        for (cx, cz), col in self._store.columns.items():
+            if col.non_empty_count > 0:
+                blocks = col.blocks
+                wx_base = cx << 4
+                wz_base = cz << 4
+                for y_idx in range(max(0, col.min_y_idx), min(CHUNK_HEIGHT, col.max_y_idx + 1)):
+                    y_off = y_idx << 8
+                    if blocks.count(b'\x00', y_off, y_off + 256) == 256:
+                        continue
+                    wy = y_idx + CHUNK_MIN_Y
+                    for lz in range(CHUNK_SIZE):
+                        wz = wz_base + lz
+                        yz_off = y_off | (lz << 4)
+                        for lx in range(CHUNK_SIZE):
+                            b_id = blocks[yz_off | lx]
+                            if b_id:
+                                yield ((wx_base + lx, wy, wz), id_to_block[b_id])
+            for pos, b_id in col.overflow.items():
+                if b_id:
+                    yield (pos, id_to_block[b_id])

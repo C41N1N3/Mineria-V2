@@ -22,6 +22,7 @@ from mineria.world.chunk_storage import (
     register_block_id,
     ChunkColumn,
     ChunkStore,
+    WorldView,
 )
 
 __all__ = [
@@ -36,6 +37,7 @@ __all__ = [
     "register_block_id",
     "ChunkColumn",
     "ChunkStore",
+    "WorldView",
     "FastPerlin2D",
     "get_chunk_coord",
     "chunk_to_world_bounds",

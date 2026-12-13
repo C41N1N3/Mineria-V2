@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from mineria.physics.raycast import voxel_raycast
 from mineria.world.chunk_storage import (
     AIR_ID,
     BLOCK_TO_ID,
@@ -22,6 +23,7 @@ from mineria.world.chunk_storage import (
     ChunkColumn,
     ChunkStore,
     ID_TO_BLOCK,
+    WorldView,
     register_block_id,
 )
 
@@ -94,6 +96,31 @@ class TestChunkStorage(unittest.TestCase):
         res = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT), capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("STORAGE_HEADLESS_OK", res.stdout)
+
+    def test_world_view_mapping_and_chunk_store_raycast(self):
+        store = ChunkStore()
+        store.set_block(10, 0, 10, "stone")
+        store.set_block(-5, -3, -8, "dirt")
+        store.set_block(0, 55, 0, "leaves")
+
+        view = WorldView(store)
+        self.assertEqual(len(view), 3)
+        self.assertIn((10, 0, 10), view)
+        self.assertNotIn((10, 1, 10), view)
+        self.assertEqual(view[(10, 0, 10)], "stone")
+        self.assertEqual(view.get((-5, -3, -8)), "dirt")
+        self.assertIsNone(view.get((99, 99, 99)))
+        self.assertEqual(dict(view.items()), {(10, 0, 10): "stone", (-5, -3, -8): "dirt", (0, 55, 0): "leaves"})
+
+        for world_arg in (store, view):
+            hit = voxel_raycast((10, 4, 10), (0, -1, 0), max_distance=10.0, world_dict=world_arg)
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit["block"], (10, 0, 10))
+            self.assertEqual(hit["normal"], (0, 1, 0))
+            self.assertAlmostEqual(hit["distance"], 3.5, places=6)
+
+            miss = voxel_raycast((10, 4, 10), (0, 1, 0), max_distance=10.0, world_dict=world_arg)
+            self.assertIsNone(miss)
 
 
 if __name__ == "__main__":

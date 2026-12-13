@@ -536,7 +536,7 @@ def run_render_tests(tc: TestCollector):
                 for y in range(3):
                     for z in range(3):
                         Mineria.del_block(999 * 16 + x, y, 999 * 16 + z)
-            Mineria.chunk_blocks.pop((999, 999), None)
+            Mineria.chunk_store.pop_column(999, 999)
             Mineria.destroy(test_chunk.entity)
 
         # Negative chunk seam rebuild smoke check
@@ -585,7 +585,7 @@ def run_render_tests(tc: TestCollector):
         finally:
             Mineria.del_block(far_bx, 0, far_bz)
             Mineria.chunks.pop(far_coord, None)
-            Mineria.chunk_blocks.pop(far_coord, None)
+            Mineria.chunk_store.pop_column(*far_coord)
             Mineria.destroy(far_chunk.entity)
         return "Chunks outside RENDER_DISTANCE remain disabled after frustum culling"
 
@@ -620,7 +620,7 @@ def run_collision_tests(tc: TestCollector):
             assert colliding is True and empty is False
         finally:
             Mineria.del_block(500, 10, 500)
-            Mineria.chunk_blocks.pop(Mineria.get_chunk_coord(500, 500), None)
+            Mineria.chunk_store.pop_column(*Mineria.get_chunk_coord(500, 500))
         return ("PARTIAL PASS", "Player AABB vs Voxel world collision penetration check verified; slope/seam scenes pending")
 
     def _test_phys_011():

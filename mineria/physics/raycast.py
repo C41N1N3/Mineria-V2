@@ -90,7 +90,46 @@ def voxel_raycast(origin: Any, direction: Any, max_distance: float = 6.0, world_
     normal = (0, 0, 0)
     t = 0.0
 
-    # If ray origin starts directly inside a solid voxel
+    # Fast path for ChunkStore / WorldView (avoids per-step tuple allocation and dict hashing)
+    store = getattr(world_dict, '_store', world_dict)
+    get_bid = getattr(store, 'get_block_id', None)
+    if get_bid is not None:
+        if get_bid(vx, vy, vz):
+            return {'block': (vx, vy, vz), 'normal': (0, 1, 0), 'distance': 0.0}
+
+        while t <= max_distance:
+            if t_max_x < t_max_y:
+                if t_max_x < t_max_z:
+                    vx += step_x
+                    t = t_max_x
+                    t_max_x += t_delta_x
+                    normal = (-step_x, 0, 0)
+                else:
+                    vz += step_z
+                    t = t_max_z
+                    t_max_z += t_delta_z
+                    normal = (0, 0, -step_z)
+            else:
+                if t_max_y < t_max_z:
+                    vy += step_y
+                    t = t_max_y
+                    t_max_y += t_delta_y
+                    normal = (0, -step_y, 0)
+                else:
+                    vz += step_z
+                    t = t_max_z
+                    t_max_z += t_delta_z
+                    normal = (0, 0, -step_z)
+
+            if t > max_distance:
+                break
+
+            if get_bid(vx, vy, vz):
+                return {'block': (vx, vy, vz), 'normal': normal, 'distance': t}
+
+        return None
+
+    # Dict / Mapping fallback path
     if (vx, vy, vz) in world_dict:
         return {'block': (vx, vy, vz), 'normal': (0, 1, 0), 'distance': 0.0}
 

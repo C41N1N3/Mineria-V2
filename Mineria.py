@@ -23,7 +23,7 @@ from mineria.blocks.registry import (
     get_face_uvs,
 )
 from mineria.world.coordinates import CHUNK_SIZE, get_chunk_coord
-from mineria.world.chunk_storage import ChunkStore, BLOCK_TO_ID
+from mineria.world.chunk_storage import ChunkStore, BLOCK_TO_ID, WorldView
 from mineria.world.noise import FastPerlin2D
 from mineria.physics.raycast import voxel_raycast, set_default_world
 from mineria.entities.combat import calculate_damage_mitigation, calculate_knockback
@@ -46,10 +46,9 @@ def rgb255(r, g, b, a=1.0):
 # ---------------------------------------------------------
 RENDER_DISTANCE = 4     # Dynamic 9x9 chunk world with camera frustum culling
 
-world = {}
-set_default_world(world)
-chunk_blocks = {}       # Fast index: (cx, cz) -> set of (x, y, z)
 chunk_store = ChunkStore()
+world = WorldView(chunk_store)
+set_default_world(chunk_store)
 chunks = {}
 generated_chunks = set()
 chunk_build_queue = []  # Time-sliced queue for background chunk generation
@@ -72,20 +71,10 @@ noise_detail = FastPerlin2D(octaves=4, seed=seed_val + 1)
 tree_noise = FastPerlin2D(octaves=2, seed=seed_val + 2)
 
 def set_block(x, y, z, block):
-    world[(x, y, z)] = block
-    c_coord = get_chunk_coord(x, z)
-    if c_coord not in chunk_blocks:
-        chunk_blocks[c_coord] = set()
-    chunk_blocks[c_coord].add((x, y, z))
     chunk_store.set_block(x, y, z, block)
 
 def del_block(x, y, z):
-    if (x, y, z) in world:
-        del world[(x, y, z)]
-        c_coord = get_chunk_coord(x, z)
-        if c_coord in chunk_blocks and (x, y, z) in chunk_blocks[c_coord]:
-            chunk_blocks[c_coord].remove((x, y, z))
-        chunk_store.del_block(x, y, z)
+    chunk_store.del_block(x, y, z)
 
 _terrain_height_cache = {}
 
@@ -104,17 +93,15 @@ def generate_chunk_data(cx, cz):
         return
 
     touched_neighbors = set()
-    w = world
-    c_set = chunk_blocks.setdefault((cx, cz), set())
-    c_add = c_set.add
     col = chunk_store.get_or_create_column(cx, cz)
     col_set = col.set_local
+    get_bid = chunk_store.get_block_id
     get_h = get_terrain_height
     t_noise = tree_noise
 
     def _place_leaf(bx, by, bz):
-        if (bx, by, bz) not in w:
-            set_block(bx, by, bz, 'leaves')
+        if get_bid(bx, by, bz) == 0:
+            chunk_store.set_block(bx, by, bz, 'leaves')
             nc = get_chunk_coord(bx, bz)
             if nc != (cx, cz):
                 touched_neighbors.add(nc)
@@ -128,39 +115,36 @@ def generate_chunk_data(cx, cz):
             x = x_start + lx
             h = get_h(x, z)
 
-            # Surface layers (direct in-chunk writes avoid redundant get_chunk_coord calls)
-            pos = (x, h, z); w[pos] = 'grass'; c_add(pos); col_set(lx, h, lz, _ID_GRASS)
-            pos = (x, h - 1, z); w[pos] = 'dirt'; c_add(pos); col_set(lx, h - 1, lz, _ID_DIRT)
-            pos = (x, h - 2, z); w[pos] = 'dirt'; c_add(pos); col_set(lx, h - 2, lz, _ID_DIRT)
+            # Surface layers (direct chunk-local bytearray writes)
+            col_set(lx, h, lz, _ID_GRASS)
+            col_set(lx, h - 1, lz, _ID_DIRT)
+            col_set(lx, h - 2, lz, _ID_DIRT)
 
             # Solid underground strata (Bedrock, Stone & Ores) - NO swiss cheese holes!
             for y in range(-8, h - 2):
-                pos = (x, y, z)
                 if y == -8:
-                    w[pos] = 'bedrock'; c_add(pos); col_set(lx, y, lz, _ID_BEDROCK)
+                    col_set(lx, y, lz, _ID_BEDROCK)
                     continue
 
                 hval = (x * 73856093 ^ y * 19349663 ^ z * 83492791) & 0xFFFFFF
                 ore_roll = hval % 1000
                 if y < -5 and ore_roll < 15:
-                    w[pos] = 'diamond_ore'; col_set(lx, y, lz, _ID_DIAMOND_ORE)
+                    col_set(lx, y, lz, _ID_DIAMOND_ORE)
                 elif y < -2 and ore_roll < 35:
-                    w[pos] = 'gold_ore'; col_set(lx, y, lz, _ID_GOLD_ORE)
+                    col_set(lx, y, lz, _ID_GOLD_ORE)
                 elif y < h - 4 and ore_roll < 90:
-                    w[pos] = 'iron_ore'; col_set(lx, y, lz, _ID_IRON_ORE)
+                    col_set(lx, y, lz, _ID_IRON_ORE)
                 elif ore_roll < 170:
-                    w[pos] = 'coal_ore'; col_set(lx, y, lz, _ID_COAL_ORE)
+                    col_set(lx, y, lz, _ID_COAL_ORE)
                 else:
-                    w[pos] = 'stone'; col_set(lx, y, lz, _ID_STONE)
-                c_add(pos)
+                    col_set(lx, y, lz, _ID_STONE)
 
             # Oak trees (sample cell center so 2-octave lattice corners never zero out on x%6==0)
             if x % 6 == 0 and z % 6 == 0:
                 if t_noise.noise2d((x + 3.0) / 12.0, (z + 3.0) / 12.0) > 0.16:
                     trunk_height = 4
                     for th in range(1, trunk_height + 1):
-                        ty = h + th
-                        pos = (x, ty, z); w[pos] = 'wood'; c_add(pos); col_set(lx, ty, lz, _ID_WOOD)
+                        col_set(lx, h + th, lz, _ID_WOOD)
                     top_y = h + trunk_height
                     for ox in range(-2, 3):
                         for oz in range(-2, 3):
@@ -171,8 +155,7 @@ def generate_chunk_data(cx, cz):
                     for ox in range(-1, 2):
                         for oz in range(-1, 2):
                             _place_leaf(x + ox, top_y + 1, z + oz)
-                    cy = top_y + 2
-                    pos = (x, cy, z); w[pos] = 'leaves'; c_add(pos); col_set(lx, cy, lz, _ID_LEAVES)
+                    col_set(lx, top_y + 2, lz, _ID_LEAVES)
 
     generated_chunks.add((cx, cz))
     for nc in touched_neighbors:
@@ -224,7 +207,7 @@ class Chunk:
         colors = []
         idx = 0
         
-        blocks_in_chunk = chunk_blocks.get((self.cx, self.cz), set())
+        blocks_in_chunk = list(chunk_store.iter_column_coords(self.cx, self.cz))
         if not blocks_in_chunk:
             self.entity.model = None
             self.entity.collider = None
@@ -644,7 +627,7 @@ class TerrariaMob(Entity):
         foot_y = self.y - self.foot_offset
         curr_y = int(math.floor(foot_y + 0.5))
         
-        if (curr_x, curr_y, curr_z) in world:
+        if chunk_store.get_block_id(curr_x, curr_y, curr_z) != 0:
             self.y = curr_y + 0.5 + self.foot_offset
             self.velocity.y = max(0.0, self.velocity.y)
             return True
@@ -658,10 +641,11 @@ class TerrariaMob(Entity):
         body_y = int(math.floor(self.y - self.foot_offset + 0.3 + 0.5))
         head_y = int(math.floor(self.y + 0.25 + 0.5))
         check_ys = (body_y,) if body_y == head_y else (body_y, head_y)
+        get_bid = chunk_store.get_block_id
         for bx in range(min_bx, max_bx + 1):
             for bz in range(min_bz, max_bz + 1):
                 for by in check_ys:
-                    if (bx, by, bz) in world:
+                    if get_bid(bx, by, bz) != 0:
                         return True
         return False
 
@@ -894,7 +878,7 @@ class Zombie(TerrariaMob):
             next_x = int(round(self.x + self.velocity.x * 0.3))
             next_y = int(math.floor(self.y - self.foot_offset + 1.0))
             next_z = int(round(self.z + self.velocity.z * 0.3))
-            if (next_x, next_y, next_z) in world:
+            if chunk_store.get_block_id(next_x, next_y, next_z) != 0:
                 self.velocity.y = 5.8
 
         self.move_horizontal_with_collision(dt)
@@ -1032,8 +1016,9 @@ def update_mob_spawner():
     sz = int(round(player.z + math.sin(angle) * dist))
     
     sy = -999
+    get_bid = chunk_store.get_block_id
     for y in range(25, -9, -1):
-        if (sx, y, sz) in world:
+        if get_bid(sx, y, sz) != 0:
             sy = y
             break
             
@@ -1094,10 +1079,11 @@ class VoxelPlayerController(Entity):
         min_by = int(math.floor(py + 0.02 + 0.5))
         max_by = int(math.floor(py + self.height - 0.02 + 0.5))
         
+        get_bid = chunk_store.get_block_id
         for bx in range(min_bx, max_bx + 1):
             for bz in range(min_bz, max_bz + 1):
                 for by in range(min_by, max_by + 1):
-                    if (bx, by, bz) in world:
+                    if get_bid(bx, by, bz) != 0:
                         return True
         return False
 
@@ -1168,10 +1154,11 @@ class VoxelPlayerController(Entity):
             start_by = int(math.floor(self.y + 0.5))
             end_by = int(math.floor(new_y - 0.2 + 0.5))
 
+            get_bid = chunk_store.get_block_id
             for bx in range(min_bx, max_bx + 1):
                 for bz in range(min_bz, max_bz + 1):
                     for by in range(start_by, end_by - 1, -1):
-                        if (bx, by, bz) in world:
+                        if get_bid(bx, by, bz) != 0:
                             surf = by + 0.5
                             if surf > highest_surface:
                                 highest_surface = surf
@@ -1207,7 +1194,7 @@ class VoxelPlayerController(Entity):
 
 def can_place_block_at(place_pos, player_controller=None):
     """Return True if place_pos is unoccupied and does not overlap the player's AABB."""
-    if place_pos in world:
+    if chunk_store.get_block_id(*place_pos) != 0:
         return False
     p = player_controller if player_controller is not None else player
     if p is None:
@@ -1224,15 +1211,16 @@ def find_safe_spawn(start_x=0, start_z=0, max_attempts=64):
     """Return (sx, surface_y, sz) with at least 2 blocks of vertical headroom above surface_y."""
     sx = int(round(start_x))
     sz = int(round(start_z))
+    get_bid = chunk_store.get_block_id
     for _ in range(max_attempts):
         sy = get_terrain_height(sx, sz)
-        if (sx, sy + 1, sz) not in world and (sx, sy + 2, sz) not in world:
+        if get_bid(sx, sy + 1, sz) == 0 and get_bid(sx, sy + 2, sz) == 0:
             return sx, sy, sz
         sx += 2
     sx = int(round(start_x))
     sy = get_terrain_height(sx, sz)
     for y in range(28, sy - 1, -1):
-        if (sx, y, sz) in world:
+        if get_bid(sx, y, sz) != 0:
             return sx, y, sz
     return sx, sy, sz
 
@@ -1361,7 +1349,7 @@ def input(key):
     if key == 'left mouse down':
         arm_swing()
         
-        block_hit = voxel_raycast(camera.world_position, camera.forward, max_distance=6.0, world_dict=world)
+        block_hit = voxel_raycast(camera.world_position, camera.forward, max_distance=6.0, world_dict=chunk_store)
         mob_reach = min(4.8, block_hit['distance']) if block_hit else 4.8
         hit_mob = find_melee_target(camera.world_position, camera.forward, mob_reach, active_mobs)
                     
@@ -1373,13 +1361,14 @@ def input(key):
             
         if block_hit:
             target_pos = block_hit['block']
-            if target_pos in world and world[target_pos] != 'bedrock':
+            b_id = chunk_store.get_block_id(*target_pos)
+            if b_id != 0 and b_id != _ID_BEDROCK:
                 del_block(*target_pos)
                 rebuild_chunks_around(target_pos)
                 
     elif key == 'right mouse down':
         arm_swing()
-        hit = voxel_raycast(camera.world_position, camera.forward, max_distance=6.0, world_dict=world)
+        hit = voxel_raycast(camera.world_position, camera.forward, max_distance=6.0, world_dict=chunk_store)
         if hit:
             norm = hit['normal']
             place_pos = (
