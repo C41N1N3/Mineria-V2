@@ -22,7 +22,8 @@ from mineria.world.chunk_storage import (
     ChunkStore,
     ID_TO_BLOCK,
 )
-from mineria.blocks.registry import BLOCK_UVS, DEFAULT_BLOCK_UVS, FACE_COLORS
+from mineria.blocks.registry import BLOCK_TEXTURES, BLOCK_UVS, DEFAULT_BLOCK_UVS, FACE_COLORS
+from mineria.rendering.atlas_shader import tile_layer_index
 
 _COORD_SORT_KEY = itemgetter(1, 0, 2)
 
@@ -174,6 +175,31 @@ def _sync_uv_bounds_table() -> List[
 
 _sync_uv_bounds_table()
 
+_DEFAULT_TILE_LAYERS: Tuple[float, float, float] = (
+    tile_layer_index(*BLOCK_TEXTURES['stone']['top']),
+    tile_layer_index(*BLOCK_TEXTURES['stone']['bottom']),
+    tile_layer_index(*BLOCK_TEXTURES['stone']['side']),
+)
+_TILE_LAYERS_BY_ID: List[Tuple[float, float, float]] = []
+
+
+def _sync_tile_layers_table() -> List[Tuple[float, float, float]]:
+    while len(_TILE_LAYERS_BY_ID) < len(ID_TO_BLOCK):
+        b_name = ID_TO_BLOCK[len(_TILE_LAYERS_BY_ID)]
+        tex = BLOCK_TEXTURES.get(b_name) if b_name else None
+        if tex is None:
+            _TILE_LAYERS_BY_ID.append(_DEFAULT_TILE_LAYERS)
+        else:
+            _TILE_LAYERS_BY_ID.append((
+                tile_layer_index(*tex['top']),
+                tile_layer_index(*tex['bottom']),
+                tile_layer_index(*tex['side']),
+            ))
+    return _TILE_LAYERS_BY_ID
+
+
+_sync_tile_layers_table()
+
 
 @dataclass(frozen=True)
 class ChunkMeshData:
@@ -230,32 +256,34 @@ class ChunkMeshData:
 
 
 class PackedVertexView:
-    """Lightweight sequence wrapper exposing (x, y, z) positions from an interleaved p3f,c4f,t2f buffer."""
+    """Lightweight sequence wrapper exposing (x, y, z) positions from an interleaved vertex buffer."""
 
-    __slots__ = ("_buf", "_count")
+    __slots__ = ("_buf", "_count", "_stride")
 
-    def __init__(self, vertex_buffer: array, vertex_count: int) -> None:
+    def __init__(self, vertex_buffer: array, vertex_count: int, stride: int = 9) -> None:
         self._buf = vertex_buffer
         self._count = vertex_count
+        self._stride = stride
 
     def __len__(self) -> int:
         return self._count
 
     def __getitem__(self, idx: Any) -> Any:
         buf = self._buf
+        s = self._stride
         if isinstance(idx, slice):
-            return [(buf[i * 9], buf[i * 9 + 1], buf[i * 9 + 2]) for i in range(*idx.indices(self._count))]
+            return [(buf[i * s], buf[i * s + 1], buf[i * s + 2]) for i in range(*idx.indices(self._count))]
         if idx < 0:
             idx += self._count
         if idx < 0 or idx >= self._count:
             raise IndexError("PackedVertexView index out of range")
-        off = idx * 9
+        off = idx * s
         return (buf[off], buf[off + 1], buf[off + 2])
 
 
 @dataclass(frozen=True)
 class PackedChunkMesh:
-    """Zero-copy interleaved GPU-ready chunk buffer (p3f,c4f,t2f) + uint32 indices."""
+    """Zero-copy interleaved GPU-ready chunk buffer + uint32 indices."""
 
     cx: int
     cz: int
@@ -264,6 +292,7 @@ class PackedChunkMesh:
     vertex_count: int
     visible_face_count: int
     source_block_count: int
+    vertex_stride: int = 9
 
     @property
     def is_empty(self) -> bool:
@@ -275,7 +304,7 @@ class PackedChunkMesh:
 
     @property
     def vertex_view(self) -> PackedVertexView:
-        return PackedVertexView(self.vertex_buffer, self.vertex_count)
+        return PackedVertexView(self.vertex_buffer, self.vertex_count, self.vertex_stride)
 
 
 def _resolve_chunk_blocks(
@@ -827,6 +856,307 @@ def build_chunk_mesh_from_storage(cx: int, cz: int, chunk_store: ChunkStore) -> 
         vertex_count=visible_faces * 4,
         visible_face_count=visible_faces,
         source_block_count=col.non_empty_count + len(col.overflow),
+    )
+
+
+def _greedy_merge_2d(mask: bytearray, width: int, height: int) -> List[Tuple[int, int, int, int, int]]:
+    """Merges identical non-zero IDs in a row-major (height x width) mask into (u, v, w, h, b_id) rects."""
+    rects: List[Tuple[int, int, int, int, int]] = []
+    for v in range(height):
+        row_off = v * width
+        u = 0
+        while u < width:
+            b_id = mask[row_off + u]
+            if not b_id:
+                u += 1
+                continue
+            w = 1
+            while u + w < width and mask[row_off + u + w] == b_id:
+                w += 1
+            h = 1
+            while v + h < height:
+                next_off = (v + h) * width + u
+                all_match = True
+                for k in range(w):
+                    if mask[next_off + k] != b_id:
+                        all_match = False
+                        break
+                if not all_match:
+                    break
+                h += 1
+            rects.append((u, v, w, h, b_id))
+            for dv in range(h):
+                clear_off = (v + dv) * width + u
+                mask[clear_off:clear_off + w] = b'\x00' * w
+            u += w
+    return rects
+
+
+def build_chunk_mesh_greedy(cx: int, cz: int, chunk_store: ChunkStore) -> PackedChunkMesh:
+    """
+    2D-mask greedy chunk mesher backed by compact 16x64x16 bytearray ChunkColumns.
+    Emits merged quads into an interleaved p3f,c4f,t3f buffer for Texture2DArray tiling.
+    """
+    col = chunk_store.get_column(cx, cz)
+    if col is None or (col.non_empty_count == 0 and not col.overflow):
+        return PackedChunkMesh(
+            cx=cx,
+            cz=cz,
+            vertex_buffer=array('f'),
+            indices=memoryview(_QUAD_INDEX_CACHE)[:0],
+            vertex_count=0,
+            visible_face_count=0,
+            source_block_count=0,
+            vertex_stride=10,
+        )
+
+    layers_by_id = _sync_tile_layers_table()
+    layers_len = len(layers_by_id)
+    default_layers = _DEFAULT_TILE_LAYERS
+
+    blocks = col.blocks
+    b_count = blocks.count
+    xm_col = chunk_store.get_column(cx - 1, cz)
+    xp_col = chunk_store.get_column(cx + 1, cz)
+    zm_col = chunk_store.get_column(cx, cz - 1)
+    zp_col = chunk_store.get_column(cx, cz + 1)
+    xm_b = xm_col.blocks if xm_col is not None else None
+    xp_b = xp_col.blocks if xp_col is not None else None
+    zm_b = zm_col.blocks if zm_col is not None else None
+    zp_b = zp_col.blocks if zp_col is not None else None
+
+    vbuf = array('f')
+    v_extend = vbuf.extend
+    visible_faces = 0
+
+    col_overflow = col.overflow if col.overflow else None
+    wx_base = cx << 4
+    wz_base = cz << 4
+    min_y_idx = max(0, col.min_y_idx)
+    max_y_idx = min(CHUNK_HEIGHT - 1, col.max_y_idx)
+    y_span = max_y_idx - min_y_idx + 1
+
+    # 1. Top (+Y) and Bottom (-Y) slices
+    mask_top = bytearray(256)
+    mask_bot = bytearray(256)
+    for y_idx in range(min_y_idx, max_y_idx + 1):
+        y_off = y_idx << 8
+        if b_count(b'\x00', y_off, y_off + 256) == 256:
+            continue
+        wy = y_idx + CHUNK_MIN_Y
+        y0 = wy - 0.5
+        y1 = wy + 0.5
+        check_top_ov = (y_idx == CHUNK_HEIGHT - 1)
+        check_bot_ov = (y_idx == 0)
+        any_top = False
+        any_bot = False
+
+        for lz in range(16):
+            wz = wz_base + lz
+            row_off = lz << 4
+            yz_off = y_off | row_off
+            for lx in range(16):
+                idx = yz_off | lx
+                b_id = blocks[idx]
+                if not b_id:
+                    continue
+                wx = wx_base + lx
+                if (col_overflow is None or (wx, CHUNK_MAX_Y, wz) not in col_overflow) if check_top_ov else (blocks[idx + 256] == 0):
+                    mask_top[row_off | lx] = b_id
+                    any_top = True
+                if (col_overflow is None or (wx, CHUNK_MIN_Y - 1, wz) not in col_overflow) if check_bot_ov else (blocks[idx - 256] == 0):
+                    mask_bot[row_off | lx] = b_id
+                    any_bot = True
+
+        if any_top:
+            for u, v, w, h, b_id in _greedy_merge_2d(mask_top, 16, 16):
+                layer = (layers_by_id[b_id] if b_id < layers_len else default_layers)[0]
+                x0 = wx_base + u - 0.5
+                x1 = x0 + w
+                z0 = wz_base + v - 0.5
+                z1 = z0 + h
+                wf = float(w)
+                hf = float(h)
+                v_extend((
+                    x0, y1, z0, _CT_R, _CT_G, _CT_B, _CT_A, 0.0, 0.0, layer,
+                    x1, y1, z0, _CT_R, _CT_G, _CT_B, _CT_A, wf,  0.0, layer,
+                    x1, y1, z1, _CT_R, _CT_G, _CT_B, _CT_A, wf,  hf,  layer,
+                    x0, y1, z1, _CT_R, _CT_G, _CT_B, _CT_A, 0.0, hf,  layer,
+                ))
+                visible_faces += 1
+
+        if any_bot:
+            for u, v, w, h, b_id in _greedy_merge_2d(mask_bot, 16, 16):
+                layer = (layers_by_id[b_id] if b_id < layers_len else default_layers)[1]
+                x0 = wx_base + u - 0.5
+                x1 = x0 + w
+                z0 = wz_base + v - 0.5
+                z1 = z0 + h
+                wf = float(w)
+                hf = float(h)
+                v_extend((
+                    x0, y0, z1, _CB_R, _CB_G, _CB_B, _CB_A, 0.0, 0.0, layer,
+                    x1, y0, z1, _CB_R, _CB_G, _CB_B, _CB_A, wf,  0.0, layer,
+                    x1, y0, z0, _CB_R, _CB_G, _CB_B, _CB_A, wf,  hf,  layer,
+                    x0, y0, z0, _CB_R, _CB_G, _CB_B, _CB_A, 0.0, hf,  layer,
+                ))
+                visible_faces += 1
+
+    # 2. Left (-X) and Right (+X) slices (width=16 along Z, height=y_span along Y)
+    mask_x_size = 16 * y_span
+    mask_left = bytearray(mask_x_size)
+    mask_right = bytearray(mask_x_size)
+    for lx in range(16):
+        x0 = wx_base + lx - 0.5
+        x1 = x0 + 1.0
+        any_left = False
+        any_right = False
+        for dy in range(y_span):
+            y_idx = min_y_idx + dy
+            y_off = y_idx << 8
+            row_off = dy << 4
+            for lz in range(16):
+                idx = y_off | (lz << 4) | lx
+                b_id = blocks[idx]
+                if not b_id:
+                    continue
+                if (blocks[idx - 1] == 0) if lx > 0 else (xm_b is None or xm_b[idx + 15] == 0):
+                    mask_left[row_off | lz] = b_id
+                    any_left = True
+                if (blocks[idx + 1] == 0) if lx < 15 else (xp_b is None or xp_b[idx - 15] == 0):
+                    mask_right[row_off | lz] = b_id
+                    any_right = True
+
+        if any_left:
+            for u, v, w, h, b_id in _greedy_merge_2d(mask_left, 16, y_span):
+                layer = (layers_by_id[b_id] if b_id < layers_len else default_layers)[2]
+                z0 = wz_base + u - 0.5
+                z1 = z0 + w
+                y0 = (min_y_idx + v + CHUNK_MIN_Y) - 0.5
+                y1 = y0 + h
+                wf = float(w)
+                hf = float(h)
+                v_extend((
+                    x0, y0, z1, _CX_R, _CX_G, _CX_B, _CX_A, 0.0, 0.0, layer,
+                    x0, y0, z0, _CX_R, _CX_G, _CX_B, _CX_A, wf,  0.0, layer,
+                    x0, y1, z0, _CX_R, _CX_G, _CX_B, _CX_A, wf,  hf,  layer,
+                    x0, y1, z1, _CX_R, _CX_G, _CX_B, _CX_A, 0.0, hf,  layer,
+                ))
+                visible_faces += 1
+
+        if any_right:
+            for u, v, w, h, b_id in _greedy_merge_2d(mask_right, 16, y_span):
+                layer = (layers_by_id[b_id] if b_id < layers_len else default_layers)[2]
+                z0 = wz_base + u - 0.5
+                z1 = z0 + w
+                y0 = (min_y_idx + v + CHUNK_MIN_Y) - 0.5
+                y1 = y0 + h
+                wf = float(w)
+                hf = float(h)
+                v_extend((
+                    x1, y0, z0, _CX_R, _CX_G, _CX_B, _CX_A, 0.0, 0.0, layer,
+                    x1, y0, z1, _CX_R, _CX_G, _CX_B, _CX_A, wf,  0.0, layer,
+                    x1, y1, z1, _CX_R, _CX_G, _CX_B, _CX_A, wf,  hf,  layer,
+                    x1, y1, z0, _CX_R, _CX_G, _CX_B, _CX_A, 0.0, hf,  layer,
+                ))
+                visible_faces += 1
+
+    # 3. Front (+Z) and Back (-Z) slices (width=16 along X, height=y_span along Y)
+    mask_front = bytearray(mask_x_size)
+    mask_back = bytearray(mask_x_size)
+    for lz in range(16):
+        z0 = wz_base + lz - 0.5
+        z1 = z0 + 1.0
+        any_front = False
+        any_back = False
+        for dy in range(y_span):
+            y_idx = min_y_idx + dy
+            yz_off = (y_idx << 8) | (lz << 4)
+            row_off = dy << 4
+            for lx in range(16):
+                idx = yz_off | lx
+                b_id = blocks[idx]
+                if not b_id:
+                    continue
+                if (blocks[idx + 16] == 0) if lz < 15 else (zp_b is None or zp_b[idx - 240] == 0):
+                    mask_front[row_off | lx] = b_id
+                    any_front = True
+                if (blocks[idx - 16] == 0) if lz > 0 else (zm_b is None or zm_b[idx + 240] == 0):
+                    mask_back[row_off | lx] = b_id
+                    any_back = True
+
+        if any_front:
+            for u, v, w, h, b_id in _greedy_merge_2d(mask_front, 16, y_span):
+                layer = (layers_by_id[b_id] if b_id < layers_len else default_layers)[2]
+                x0 = wx_base + u - 0.5
+                x1 = x0 + w
+                y0 = (min_y_idx + v + CHUNK_MIN_Y) - 0.5
+                y1 = y0 + h
+                wf = float(w)
+                hf = float(h)
+                v_extend((
+                    x1, y0, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 0.0, 0.0, layer,
+                    x0, y0, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, wf,  0.0, layer,
+                    x0, y1, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, wf,  hf,  layer,
+                    x1, y1, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 0.0, hf,  layer,
+                ))
+                visible_faces += 1
+
+        if any_back:
+            for u, v, w, h, b_id in _greedy_merge_2d(mask_back, 16, y_span):
+                layer = (layers_by_id[b_id] if b_id < layers_len else default_layers)[2]
+                x0 = wx_base + u - 0.5
+                x1 = x0 + w
+                y0 = (min_y_idx + v + CHUNK_MIN_Y) - 0.5
+                y1 = y0 + h
+                wf = float(w)
+                hf = float(h)
+                v_extend((
+                    x0, y0, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 0.0, 0.0, layer,
+                    x1, y0, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, wf,  0.0, layer,
+                    x1, y1, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, wf,  hf,  layer,
+                    x0, y1, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 0.0, hf,  layer,
+                ))
+                visible_faces += 1
+
+    # 4. Rare overflow blocks outside [-16, 48)
+    if col_overflow is not None:
+        get_bid = chunk_store.get_block_id
+        for (wx, wy, wz), b_id in col_overflow.items():
+            if not b_id:
+                continue
+            tl, bl, sl = layers_by_id[b_id] if b_id < layers_len else default_layers
+            x0, x1 = wx - 0.5, wx + 0.5
+            y0, y1 = wy - 0.5, wy + 0.5
+            z0, z1 = wz - 0.5, wz + 0.5
+            if get_bid(wx, wy + 1, wz) == 0:
+                v_extend((x0, y1, z0, _CT_R, _CT_G, _CT_B, _CT_A, 0.0, 0.0, tl, x1, y1, z0, _CT_R, _CT_G, _CT_B, _CT_A, 1.0, 0.0, tl, x1, y1, z1, _CT_R, _CT_G, _CT_B, _CT_A, 1.0, 1.0, tl, x0, y1, z1, _CT_R, _CT_G, _CT_B, _CT_A, 0.0, 1.0, tl))
+                visible_faces += 1
+            if get_bid(wx, wy - 1, wz) == 0:
+                v_extend((x0, y0, z1, _CB_R, _CB_G, _CB_B, _CB_A, 0.0, 0.0, bl, x1, y0, z1, _CB_R, _CB_G, _CB_B, _CB_A, 1.0, 0.0, bl, x1, y0, z0, _CB_R, _CB_G, _CB_B, _CB_A, 1.0, 1.0, bl, x0, y0, z0, _CB_R, _CB_G, _CB_B, _CB_A, 0.0, 1.0, bl))
+                visible_faces += 1
+            if get_bid(wx - 1, wy, wz) == 0:
+                v_extend((x0, y0, z1, _CX_R, _CX_G, _CX_B, _CX_A, 0.0, 0.0, sl, x0, y0, z0, _CX_R, _CX_G, _CX_B, _CX_A, 1.0, 0.0, sl, x0, y1, z0, _CX_R, _CX_G, _CX_B, _CX_A, 1.0, 1.0, sl, x0, y1, z1, _CX_R, _CX_G, _CX_B, _CX_A, 0.0, 1.0, sl))
+                visible_faces += 1
+            if get_bid(wx + 1, wy, wz) == 0:
+                v_extend((x1, y0, z0, _CX_R, _CX_G, _CX_B, _CX_A, 0.0, 0.0, sl, x1, y0, z1, _CX_R, _CX_G, _CX_B, _CX_A, 1.0, 0.0, sl, x1, y1, z1, _CX_R, _CX_G, _CX_B, _CX_A, 1.0, 1.0, sl, x1, y1, z0, _CX_R, _CX_G, _CX_B, _CX_A, 0.0, 1.0, sl))
+                visible_faces += 1
+            if get_bid(wx, wy, wz + 1) == 0:
+                v_extend((x1, y0, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 0.0, 0.0, sl, x0, y0, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 1.0, 0.0, sl, x0, y1, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 1.0, 1.0, sl, x1, y1, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 0.0, 1.0, sl))
+                visible_faces += 1
+            if get_bid(wx, wy, wz - 1) == 0:
+                v_extend((x0, y0, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 0.0, 0.0, sl, x1, y0, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 1.0, 0.0, sl, x1, y1, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 1.0, 1.0, sl, x0, y1, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 0.0, 1.0, sl))
+                visible_faces += 1
+
+    return PackedChunkMesh(
+        cx=cx,
+        cz=cz,
+        vertex_buffer=vbuf,
+        indices=_get_quad_indices(visible_faces),
+        vertex_count=visible_faces * 4,
+        visible_face_count=visible_faces,
+        source_block_count=col.non_empty_count + len(col.overflow),
+        vertex_stride=10,
     )
 
 

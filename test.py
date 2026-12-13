@@ -530,7 +530,7 @@ def run_render_tests(tc: TestCollector):
                         Mineria.set_block(999 * 16 + x, y, 999 * 16 + z, 'stone')
             test_chunk.build_mesh()
             verts_count = len(test_chunk.entity.model.vertices) if test_chunk.entity.model else 0
-            assert verts_count == 216, f"Face culling error: expected 216 vertices for 3x3x3 cube, got {verts_count}"
+            assert verts_count == 24, f"Greedy face culling error: expected 24 vertices for uniform 3x3x3 cube, got {verts_count}"
         finally:
             for x in range(3):
                 for y in range(3):

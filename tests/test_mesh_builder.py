@@ -34,6 +34,7 @@ from mineria.rendering.mesh_builder import (
     build_chunk_mesh_buffers,
     build_chunk_mesh_data,
     build_chunk_mesh_from_storage,
+    build_chunk_mesh_greedy,
     FACE_NORMALS,
 )
 from mineria.world.chunk_storage import ChunkStore
@@ -513,6 +514,61 @@ class TestMeshBuilder(unittest.TestCase):
             self.assertEqual(len(packed.vertex_view), ref.vertex_count)
             self.assertEqual(len(packed.indices), ref.visible_face_count * 6)
             self.assertEqual(quads_from_packed(packed), quads_from_mesh_data(ref))
+
+    def test_17_greedy_mesher_reduces_geometry_and_conserves_area(self):
+        """17. Greedy mesher merges coplanar faces, conserves total surface area, and respects block boundaries."""
+        # (a) Uniform 3x3x3 stone cube -> 6 merged faces (24 vertices)
+        uniform_store = ChunkStore()
+        for x in range(3):
+            for y in range(3):
+                for z in range(3):
+                    uniform_store.set_block(x, y, z, 'stone')
+        g_uniform = build_chunk_mesh_greedy(0, 0, uniform_store)
+        self.assertEqual(g_uniform.visible_face_count, 6)
+        self.assertEqual(g_uniform.vertex_count, 24)
+        self.assertEqual(len(g_uniform.vertex_view), 24)
+
+        # (b) Checkerboard 3x3x3 stone/dirt -> unmerged 54 faces (216 vertices)
+        checker_store = ChunkStore()
+        for x in range(3):
+            for y in range(3):
+                for z in range(3):
+                    checker_store.set_block(x, y, z, 'stone' if (x + y + z) % 2 == 0 else 'dirt')
+        g_checker = build_chunk_mesh_greedy(0, 0, checker_store)
+        self.assertEqual(g_checker.visible_face_count, 54)
+        self.assertEqual(g_checker.vertex_count, 216)
+
+        # (c) Representative 16x16 terrain chunk with hill -> large reduction + exact area conservation
+        world = {}
+        store = ChunkStore()
+        for x in range(16):
+            for z in range(16):
+                for y, b in [(-8, 'bedrock'), *[(yy, 'stone') for yy in range(-7, 0)], (0, 'dirt'), (1, 'grass')]:
+                    world[(x, y, z)] = b
+                    store.set_block(x, y, z, b)
+        for x in range(4, 12):
+            for z in range(4, 12):
+                world[(x, 2, z)] = 'grass'
+                store.set_block(x, 2, z, 'grass')
+                world[(x, 1, z)] = 'dirt'
+                store.set_block(x, 1, z, 'dirt')
+
+        ref = build_chunk_mesh_data(0, 0, world, deterministic_sort=True)
+        greedy = build_chunk_mesh_greedy(0, 0, store)
+        self.assertLess(greedy.visible_face_count, ref.visible_face_count // 4)
+
+        # Verify total quad surface area equals unit-quad visible_face_count
+        total_area = 0.0
+        vv = greedy.vertex_view
+        for q in range(greedy.visible_face_count):
+            v0, v1, v2 = vv[q * 4], vv[q * 4 + 1], vv[q * 4 + 2]
+            e1 = (v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2])
+            e2 = (v2[0] - v1[0], v2[1] - v1[1], v2[2] - v1[2])
+            cx = e1[1] * e2[2] - e1[2] * e2[1]
+            cy = e1[2] * e2[0] - e1[0] * e2[2]
+            cz = e1[0] * e2[1] - e1[1] * e2[0]
+            total_area += (cx * cx + cy * cy + cz * cz) ** 0.5
+        self.assertAlmostEqual(total_area, float(ref.visible_face_count), places=4)
 
 
 if __name__ == '__main__':

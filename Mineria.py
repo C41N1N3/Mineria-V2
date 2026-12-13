@@ -28,13 +28,16 @@ from mineria.world.noise import FastPerlin2D
 from mineria.physics.raycast import voxel_raycast, set_default_world
 from mineria.entities.combat import calculate_damage_mitigation, calculate_knockback
 from mineria.core.logger import get_logger
-from mineria.rendering.mesh_builder import build_chunk_mesh_from_storage
+from mineria.rendering.atlas_shader import create_voxel_tiling_shader, load_atlas_texture_array
+from mineria.rendering.mesh_builder import build_chunk_mesh_greedy
 
 logger = get_logger("engine")
 
 _bootstrapped = False
 app = None
 atlas = None
+chunk_tile_array = None
+chunk_tiling_shader = None
 
 selected_block_idx = 0
 
@@ -168,29 +171,34 @@ class Chunk:
     def __init__(self, cx, cz):
         self.cx = cx
         self.cz = cz
-        self.entity = Entity(texture=atlas, double_sided=False)
+        self.entity = Entity(double_sided=False)
         self.entity.set_transparency(False)
         self.entity.collider = None
         self.has_mesh = False
         
     def build_mesh(self):
         """
-        Synthesizes chunk mesh via zero-dict bytearray storage mesher (MESH-017).
-        Emits packed p3f,c4f,t2f buffers directly into Panda3D GPU memory.
+        Synthesizes chunk mesh via greedy 2D-mask bytearray mesher (MESH-017).
+        Emits packed p3f,c4f,t3f buffers tiled via Texture2DArray + GLSL shader.
         """
-        packed = build_chunk_mesh_from_storage(self.cx, self.cz, chunk_store)
+        packed = build_chunk_mesh_greedy(self.cx, self.cz, chunk_store)
         if not packed.is_empty:
             new_mesh = Mesh(
                 vertices=packed.vertex_view,
                 triangles=packed.indices,
                 vertex_buffer=packed.vertex_buffer,
                 vertex_buffer_length=packed.vertex_count,
-                vertex_buffer_format='p3f,c4f,t2f',
+                vertex_buffer_format='p3f,c4f,t3f',
                 mode='triangle',
                 static=True,
             )
             self.entity.model = new_mesh
-            self.entity.texture = atlas
+            if chunk_tile_array is not None and chunk_tiling_shader is not None:
+                self.entity.clear_texture()
+                self.entity.set_texture(chunk_tile_array, 1)
+                self.entity.set_shader(chunk_tiling_shader)
+            else:
+                self.entity.texture = atlas
             self.entity.set_transparency(False)
             self.entity.collider = None
             self.has_mesh = True
@@ -1468,7 +1476,7 @@ def _init_initial_world() -> None:
 
 def bootstrap() -> None:
     """Initialize the Ursina runtime, atmosphere, HUD, and starting world once."""
-    global _bootstrapped, app, atlas
+    global _bootstrapped, app, atlas, chunk_tile_array, chunk_tiling_shader
     if _bootstrapped:
         return
 
@@ -1480,6 +1488,9 @@ def bootstrap() -> None:
         atlas.filtering = False
     else:
         logger.error("Primary texture atlas 'mineria_atlas.png' could not be loaded.")
+
+    chunk_tile_array = load_atlas_texture_array(PROJECT_DIR / 'mineria_atlas.png')
+    chunk_tiling_shader = create_voxel_tiling_shader()
 
     logger.info("Initializing dynamic Minecraft world + Terraria entities...")
     _init_hud_and_atmosphere()
