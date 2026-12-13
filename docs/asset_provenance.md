@@ -10,7 +10,7 @@
 
 | Asset Path | Type | Dimensions | Origin & Author | License / Status | Public Release Status | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `mineria_atlas.png` | PNG (RGBA) | 64x64 px | Independently authored for Mineria | Original / Approved | **APPROVED** | 4x4 grid of 16x16 pixel block textures (Grass, Dirt, Stone, Cobblestone, Wood, Leaves, Planks, Sand, Bricks, Ores, Bedrock). Half-texel UV insets applied. |
+| `mineria_atlas.png` | PNG (RGBA) | 256x256 px | Independently authored for Mineria | Original / Approved | **APPROVED** | 4x4 grid of 64x64 pixel block textures (Grass, Dirt, Stone, Cobblestone, Wood, Leaves, Planks, Sand, Bricks, Ores, Bedrock), sliced at runtime into a 16-layer `Texture2DArray` for greedy meshing. |
 | `texture.png` | PNG (RGBA) | 64x64 px | Legacy external reference texture | Unverified third-party | **REMOVED FROM RUNTIME & GIT (`LEGAL-005`)** | Runtime fallback removed from `Mineria.py` and excluded from Git via `.gitignore` (not distributed in `Mineria-V2`). Final `LEGAL-003` human signoff pending. |
 
 ---
@@ -39,6 +39,7 @@
 
 - [x] Initial asset inventory compiled.
 - [x] Fallback `texture.png` removed from `Mineria.py` and excluded from `Mineria-V2` Git history (`LEGAL-005`).
+- [x] Project `LICENSE` (MIT, `LEGAL-001`) and `THIRD_PARTY_NOTICES.md` (`LEGAL-002`) added to repository root.
 - [x] Machine-specific symlinks (`ursina`, `perlin_noise`) removed (`PLATFORM-006`).
 - [x] Reference directories excluded via `.gitignore` (`LEGAL-001`, `LEGAL-004`).
 - [ ] Final human signoff recorded for `LEGAL-003`.

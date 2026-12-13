@@ -31,8 +31,9 @@ import argparse
 from pathlib import Path
 from datetime import datetime
 
-# Set headless mode for Ursina/Panda3D by default in automated tests
-os.environ.setdefault('HEADLESS', '1')
+# Set headless mode for Ursina/Panda3D by default unless --visual-smoke is requested
+if "--visual-smoke" not in sys.argv:
+    os.environ.setdefault('HEADLESS', '1')
 
 # Ensure Mineria-Project root is in sys.path
 REPO_ROOT = Path(__file__).resolve().parent
@@ -791,6 +792,53 @@ def run_smoke_test(tc: TestCollector):
     tc.record_test("Core", "CORE-001", "Clean project installation", "PARTIAL PASS", 0.0, "Headless smoke test and runtime imports verified; isolated clean virtualenv installation log without user-site packages or symlinks pending")
 
 
+def run_visual_smoke_test(tc: TestCollector):
+    print("\n=== Running Windowed Visual Smoke Test ===")
+    Mineria = _load_engine()
+
+    def _test_visual_smoke():
+        import panda3d.core as p3d
+        from PIL import Image
+
+        shots_dir = RUN_DIR / "screenshots"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        day_path = shots_dir / "visual_smoke_day.png"
+        night_path = shots_dir / "visual_smoke_night.png"
+
+        # 1. Daytime capture
+        Mineria.time_of_day = 0.25
+        for _ in range(15):
+            Mineria.app.step()
+            Mineria.update()
+        ok_day = Mineria.app.win.saveScreenshot(p3d.Filename.from_os_specific(str(day_path)))
+        assert ok_day and day_path.exists() and day_path.stat().st_size > 10_000, "Day screenshot failed or empty"
+
+        # 2. Nighttime + hotbar switch capture
+        Mineria.input('3')
+        Mineria.time_of_day = 0.65
+        for _ in range(15):
+            Mineria.app.step()
+            Mineria.update()
+        ok_night = Mineria.app.win.saveScreenshot(p3d.Filename.from_os_specific(str(night_path)))
+        assert ok_night and night_path.exists() and night_path.stat().st_size > 10_000, "Night screenshot failed or empty"
+
+        def _img_stats(path: Path):
+            im = Image.open(path).convert("RGB")
+            small = im.resize((160, 90))
+            pixels = list(small.get_flattened_data() if hasattr(small, "get_flattened_data") else small.getdata())
+            mean_lum = sum(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in pixels) / len(pixels)
+            distinct = len(set(pixels))
+            return mean_lum, distinct
+
+        day_lum, day_colors = _img_stats(day_path)
+        night_lum, night_colors = _img_stats(night_path)
+        assert day_colors > 20 and night_colors > 20, f"Blank/flat frame detected: day_colors={day_colors}, night_colors={night_colors}"
+        assert day_lum > 10.0 and day_lum > night_lum, f"Unexpected day/night luminance: day={day_lum:.1f}, night={night_lum:.1f}"
+        return f"Day ({day_lum:.1f} lum, {day_colors} colors) & Night ({night_lum:.1f} lum, {night_colors} colors) captured -> {shots_dir}"
+
+    tc.run_case("Visual", "TEST-006", "Rendering test scenes", _test_visual_smoke)
+
+
 def generate_queue_and_dashboard():
     print("\n=== Generating Ledger, Queue, and Dashboard ===")
     from mineria.core.ledger import generate_all_ledger_artifacts
@@ -845,6 +893,7 @@ def main():
     parser.add_argument("--persistence", action="store_true", help="Run world persistence tests")
     parser.add_argument("--benchmark", action="store_true", help="Run performance benchmarks")
     parser.add_argument("--visual", action="store_true", help="Run visual verification tests")
+    parser.add_argument("--visual-smoke", action="store_true", help="Launch windowed render & verify day/night screenshots")
     parser.add_argument("--dashboard", action="store_true", help="Generate milestone dashboard")
     parser.add_argument("--queue", action="store_true", help="Generate implementation queue")
     parser.add_argument("--release-gate", action="store_true", help="Evaluate milestone release gates")
@@ -879,7 +928,9 @@ def main():
         if getattr(args, flag_name) or args.all:
             runner(tc)
 
-    if args.visual:
+    if args.visual_smoke:
+        run_visual_smoke_test(tc)
+    elif args.visual:
         tc.record_test("Visual", "TEST-006", "Rendering test scenes", "PARTIAL PASS", 5.0, "Automated checks PASS; human visual inspection required")
 
     if args.all:

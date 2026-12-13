@@ -86,9 +86,16 @@ env HEADLESS=1 python -B test.py --smoke --unit --worldgen --render --collision 
 HEADLESS=1 python -B test.py --smoke --unit --worldgen --render --collision --integration --benchmark --release-gate
 ```
 
+Run the windowed visual smoke test (captures day/night PNG screenshots and verifies non-blank luminance/color variance):
+
+```fish
+python -B test.py --visual-smoke
+```
+
 ---
 
-## Cleanroom & Asset Provenance
+## Cleanroom, CI & License
 
-- `mineria_atlas.png` is the primary and sole runtime block texture atlas (author-created).
-- Any external study materials and unverified legacy fallback assets are excluded from this repository via `.gitignore`. See [docs/asset_provenance.md](docs/asset_provenance.md) for the full provenance inventory.
+- **License:** MIT License ([LICENSE](LICENSE)); third-party dependency notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **CI:** GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the pure-Python `unittest` suite on both `ubuntu-latest` and `windows-latest`, plus the full headless QA suite on Ubuntu.
+- **Asset Provenance:** `mineria_atlas.png` is the sole runtime block texture atlas (author-created). Any external study materials and unverified legacy fallback assets are excluded via `.gitignore`. See [docs/asset_provenance.md](docs/asset_provenance.md).
