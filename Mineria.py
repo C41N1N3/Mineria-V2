@@ -23,11 +23,12 @@ from mineria.blocks.registry import (
     get_face_uvs,
 )
 from mineria.world.coordinates import CHUNK_SIZE, get_chunk_coord
+from mineria.world.chunk_storage import ChunkStore, BLOCK_TO_ID
 from mineria.world.noise import FastPerlin2D
 from mineria.physics.raycast import voxel_raycast, set_default_world
 from mineria.entities.combat import calculate_damage_mitigation, calculate_knockback
 from mineria.core.logger import get_logger
-from mineria.rendering.mesh_builder import build_chunk_mesh_buffers
+from mineria.rendering.mesh_builder import build_chunk_mesh_from_storage
 
 logger = get_logger("engine")
 
@@ -56,10 +57,22 @@ RENDER_DISTANCE = 4     # Dynamic 9x9 chunk world with camera frustum culling
 world = {}
 set_default_world(world)
 chunk_blocks = {}       # Fast index: (cx, cz) -> set of (x, y, z)
+chunk_store = ChunkStore()
 chunks = {}
 generated_chunks = set()
 chunk_build_queue = []  # Time-sliced queue for background chunk generation
 queued_chunk_set = set()
+
+_ID_GRASS = BLOCK_TO_ID['grass']
+_ID_DIRT = BLOCK_TO_ID['dirt']
+_ID_BEDROCK = BLOCK_TO_ID['bedrock']
+_ID_STONE = BLOCK_TO_ID['stone']
+_ID_COAL_ORE = BLOCK_TO_ID['coal_ore']
+_ID_IRON_ORE = BLOCK_TO_ID['iron_ore']
+_ID_GOLD_ORE = BLOCK_TO_ID['gold_ore']
+_ID_DIAMOND_ORE = BLOCK_TO_ID['diamond_ore']
+_ID_WOOD = BLOCK_TO_ID['wood']
+_ID_LEAVES = BLOCK_TO_ID['leaves']
 
 seed_val = random.randint(1000, 99999)
 noise_base = FastPerlin2D(octaves=2, seed=seed_val)
@@ -72,6 +85,7 @@ def set_block(x, y, z, block):
     if c_coord not in chunk_blocks:
         chunk_blocks[c_coord] = set()
     chunk_blocks[c_coord].add((x, y, z))
+    chunk_store.set_block(x, y, z, block)
 
 def del_block(x, y, z):
     if (x, y, z) in world:
@@ -79,6 +93,7 @@ def del_block(x, y, z):
         c_coord = get_chunk_coord(x, z)
         if c_coord in chunk_blocks and (x, y, z) in chunk_blocks[c_coord]:
             chunk_blocks[c_coord].remove((x, y, z))
+        chunk_store.del_block(x, y, z)
 
 _terrain_height_cache = {}
 
@@ -100,6 +115,8 @@ def generate_chunk_data(cx, cz):
     w = world
     c_set = chunk_blocks.setdefault((cx, cz), set())
     c_add = c_set.add
+    col = chunk_store.get_or_create_column(cx, cz)
+    col_set = col.set_local
     get_h = get_terrain_height
     t_noise = tree_noise
 
@@ -112,54 +129,58 @@ def generate_chunk_data(cx, cz):
 
     x_start = cx * CHUNK_SIZE
     z_start = cz * CHUNK_SIZE
-    
-    for z in range(z_start, z_start + CHUNK_SIZE):
-        for x in range(x_start, x_start + CHUNK_SIZE):
+
+    for lz in range(CHUNK_SIZE):
+        z = z_start + lz
+        for lx in range(CHUNK_SIZE):
+            x = x_start + lx
             h = get_h(x, z)
-            
+
             # Surface layers (direct in-chunk writes avoid redundant get_chunk_coord calls)
-            pos = (x, h, z); w[pos] = 'grass'; c_add(pos)
-            pos = (x, h - 1, z); w[pos] = 'dirt'; c_add(pos)
-            pos = (x, h - 2, z); w[pos] = 'dirt'; c_add(pos)
-            
+            pos = (x, h, z); w[pos] = 'grass'; c_add(pos); col_set(lx, h, lz, _ID_GRASS)
+            pos = (x, h - 1, z); w[pos] = 'dirt'; c_add(pos); col_set(lx, h - 1, lz, _ID_DIRT)
+            pos = (x, h - 2, z); w[pos] = 'dirt'; c_add(pos); col_set(lx, h - 2, lz, _ID_DIRT)
+
             # Solid underground strata (Bedrock, Stone & Ores) - NO swiss cheese holes!
             for y in range(-8, h - 2):
                 pos = (x, y, z)
                 if y == -8:
-                    w[pos] = 'bedrock'; c_add(pos)
+                    w[pos] = 'bedrock'; c_add(pos); col_set(lx, y, lz, _ID_BEDROCK)
                     continue
-                
+
                 hval = (x * 73856093 ^ y * 19349663 ^ z * 83492791) & 0xFFFFFF
                 ore_roll = hval % 1000
                 if y < -5 and ore_roll < 15:
-                    w[pos] = 'diamond_ore'
+                    w[pos] = 'diamond_ore'; col_set(lx, y, lz, _ID_DIAMOND_ORE)
                 elif y < -2 and ore_roll < 35:
-                    w[pos] = 'gold_ore'
+                    w[pos] = 'gold_ore'; col_set(lx, y, lz, _ID_GOLD_ORE)
                 elif y < h - 4 and ore_roll < 90:
-                    w[pos] = 'iron_ore'
+                    w[pos] = 'iron_ore'; col_set(lx, y, lz, _ID_IRON_ORE)
                 elif ore_roll < 170:
-                    w[pos] = 'coal_ore'
+                    w[pos] = 'coal_ore'; col_set(lx, y, lz, _ID_COAL_ORE)
                 else:
-                    w[pos] = 'stone'
+                    w[pos] = 'stone'; col_set(lx, y, lz, _ID_STONE)
                 c_add(pos)
-            
+
             # Oak trees (sample cell center so 2-octave lattice corners never zero out on x%6==0)
             if x % 6 == 0 and z % 6 == 0:
                 if t_noise.noise2d((x + 3.0) / 12.0, (z + 3.0) / 12.0) > 0.16:
                     trunk_height = 4
                     for th in range(1, trunk_height + 1):
-                        pos = (x, h + th, z); w[pos] = 'wood'; c_add(pos)
+                        ty = h + th
+                        pos = (x, ty, z); w[pos] = 'wood'; c_add(pos); col_set(lx, ty, lz, _ID_WOOD)
                     top_y = h + trunk_height
-                    for lx in range(-2, 3):
-                        for lz in range(-2, 3):
+                    for ox in range(-2, 3):
+                        for oz in range(-2, 3):
                             for ly in range(top_y - 1, top_y + 1):
-                                if abs(lx) == 2 and abs(lz) == 2:
+                                if abs(ox) == 2 and abs(oz) == 2:
                                     continue
-                                _place_leaf(x + lx, ly, z + lz)
-                    for lx in range(-1, 2):
-                        for lz in range(-1, 2):
-                            _place_leaf(x + lx, top_y + 1, z + lz)
-                    pos = (x, top_y + 2, z); w[pos] = 'leaves'; c_add(pos)
+                                _place_leaf(x + ox, ly, z + oz)
+                    for ox in range(-1, 2):
+                        for oz in range(-1, 2):
+                            _place_leaf(x + ox, top_y + 1, z + oz)
+                    cy = top_y + 2
+                    pos = (x, cy, z); w[pos] = 'leaves'; c_add(pos); col_set(lx, cy, lz, _ID_LEAVES)
 
     generated_chunks.add((cx, cz))
     for nc in touched_neighbors:
@@ -179,17 +200,10 @@ class Chunk:
         
     def build_mesh(self):
         """
-        Synthesizes chunk mesh via packed pure CPU vertex buffer builder (MESH-017).
-        Eliminates intermediate tuple/Color/Vec unpacking before Panda3D GPU upload.
+        Synthesizes chunk mesh via zero-dict bytearray storage mesher (MESH-017).
+        Emits packed p3f,c4f,t2f buffers directly into Panda3D GPU memory.
         """
-        blocks_in_chunk = chunk_blocks.get((self.cx, self.cz), set())
-        if not blocks_in_chunk:
-            self.entity.model = None
-            self.entity.collider = None
-            self.has_mesh = False
-            return
-
-        packed = build_chunk_mesh_buffers(self.cx, self.cz, world, chunk_blocks=blocks_in_chunk)
+        packed = build_chunk_mesh_from_storage(self.cx, self.cz, chunk_store)
         if not packed.is_empty:
             new_mesh = Mesh(
                 vertices=packed.vertex_view,

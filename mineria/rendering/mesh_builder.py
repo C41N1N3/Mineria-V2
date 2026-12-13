@@ -15,6 +15,13 @@ from operator import itemgetter
 from typing import Dict, List, Tuple, Any, Optional, Mapping, Iterable
 
 from mineria.world.coordinates import chunk_to_world_bounds
+from mineria.world.chunk_storage import (
+    CHUNK_HEIGHT,
+    CHUNK_MAX_Y,
+    CHUNK_MIN_Y,
+    ChunkStore,
+    ID_TO_BLOCK,
+)
 from mineria.blocks.registry import BLOCK_UVS, DEFAULT_BLOCK_UVS, FACE_COLORS
 
 _COORD_SORT_KEY = itemgetter(1, 0, 2)
@@ -129,6 +136,43 @@ _N_LEFT4 = (FACE_NORMALS['left'],) * 4
 _N_RIGHT4 = (FACE_NORMALS['right'],) * 4
 _N_FRONT4 = (FACE_NORMALS['front'],) * 4
 _N_BACK4 = (FACE_NORMALS['back'],) * 4
+
+_CT_R, _CT_G, _CT_B, _CT_A = NORMALIZED_FACE_COLORS['top'][0]
+_CB_R, _CB_G, _CB_B, _CB_A = NORMALIZED_FACE_COLORS['bottom'][0]
+_CX_R, _CX_G, _CX_B, _CX_A = NORMALIZED_FACE_COLORS['side_x'][0]
+_CZ_R, _CZ_G, _CZ_B, _CZ_A = NORMALIZED_FACE_COLORS['side_z'][0]
+
+
+def _uv_bounds_from_faces(
+    norm_faces: Dict[str, Tuple[Tuple[float, float], ...]]
+) -> Tuple[Tuple[float, float, float, float], Tuple[float, float, float, float], Tuple[float, float, float, float]]:
+    t = norm_faces['top']
+    b = norm_faces['bottom']
+    s = norm_faces['side']
+    return (
+        (t[0][0], t[0][1], t[2][0], t[2][1]),
+        (b[0][0], b[0][1], b[2][0], b[2][1]),
+        (s[0][0], s[0][1], s[2][0], s[2][1]),
+    )
+
+
+_DEFAULT_UV_BOUNDS = _uv_bounds_from_faces(DEFAULT_NORMALIZED_UVS)
+_PACKED_UV_BOUNDS_BY_ID: List[
+    Tuple[Tuple[float, float, float, float], Tuple[float, float, float, float], Tuple[float, float, float, float]]
+] = []
+
+
+def _sync_uv_bounds_table() -> List[
+    Tuple[Tuple[float, float, float, float], Tuple[float, float, float, float], Tuple[float, float, float, float]]
+]:
+    while len(_PACKED_UV_BOUNDS_BY_ID) < len(ID_TO_BLOCK):
+        b_name = ID_TO_BLOCK[len(_PACKED_UV_BOUNDS_BY_ID)]
+        norm_faces = NORMALIZED_BLOCK_UVS.get(b_name, DEFAULT_NORMALIZED_UVS) if b_name else DEFAULT_NORMALIZED_UVS
+        _PACKED_UV_BOUNDS_BY_ID.append(_uv_bounds_from_faces(norm_faces))
+    return _PACKED_UV_BOUNDS_BY_ID
+
+
+_sync_uv_bounds_table()
 
 
 @dataclass(frozen=True)
@@ -521,6 +565,268 @@ def build_chunk_mesh_buffers(
         vertex_count=visible_faces * 4,
         visible_face_count=visible_faces,
         source_block_count=source_block_count,
+    )
+
+
+def _emit_storage_block_faces(
+    v_extend: Any,
+    wx: int,
+    wy: int,
+    wz: int,
+    uv_bounds: Tuple[Tuple[float, float, float, float], Tuple[float, float, float, float], Tuple[float, float, float, float]],
+    vis_top: bool,
+    vis_bot: bool,
+    vis_left: bool,
+    vis_right: bool,
+    vis_front: bool,
+    vis_back: bool,
+) -> int:
+    """Emits visible cube faces for a single storage block into v_extend, returning face count."""
+    x0 = wx - 0.5
+    x1 = wx + 0.5
+    y0 = wy - 0.5
+    y1 = wy + 0.5
+    z0 = wz - 0.5
+    z1 = wz + 0.5
+    faces = 0
+
+    if vis_top:
+        u0, v0, u1, v1 = uv_bounds[0]
+        v_extend((
+            x0, y1, z0, _CT_R, _CT_G, _CT_B, _CT_A, u0, v0,
+            x1, y1, z0, _CT_R, _CT_G, _CT_B, _CT_A, u1, v0,
+            x1, y1, z1, _CT_R, _CT_G, _CT_B, _CT_A, u1, v1,
+            x0, y1, z1, _CT_R, _CT_G, _CT_B, _CT_A, u0, v1,
+        ))
+        faces += 1
+
+    if vis_bot:
+        u0, v0, u1, v1 = uv_bounds[1]
+        v_extend((
+            x0, y0, z1, _CB_R, _CB_G, _CB_B, _CB_A, u0, v0,
+            x1, y0, z1, _CB_R, _CB_G, _CB_B, _CB_A, u1, v0,
+            x1, y0, z0, _CB_R, _CB_G, _CB_B, _CB_A, u1, v1,
+            x0, y0, z0, _CB_R, _CB_G, _CB_B, _CB_A, u0, v1,
+        ))
+        faces += 1
+
+    su0, sv0, su1, sv1 = uv_bounds[2]
+    if vis_left:
+        v_extend((
+            x0, y0, z1, _CX_R, _CX_G, _CX_B, _CX_A, su0, sv0,
+            x0, y0, z0, _CX_R, _CX_G, _CX_B, _CX_A, su1, sv0,
+            x0, y1, z0, _CX_R, _CX_G, _CX_B, _CX_A, su1, sv1,
+            x0, y1, z1, _CX_R, _CX_G, _CX_B, _CX_A, su0, sv1,
+        ))
+        faces += 1
+
+    if vis_right:
+        v_extend((
+            x1, y0, z0, _CX_R, _CX_G, _CX_B, _CX_A, su0, sv0,
+            x1, y0, z1, _CX_R, _CX_G, _CX_B, _CX_A, su1, sv0,
+            x1, y1, z1, _CX_R, _CX_G, _CX_B, _CX_A, su1, sv1,
+            x1, y1, z0, _CX_R, _CX_G, _CX_B, _CX_A, su0, sv1,
+        ))
+        faces += 1
+
+    if vis_front:
+        v_extend((
+            x1, y0, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su0, sv0,
+            x0, y0, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su1, sv0,
+            x0, y1, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su1, sv1,
+            x1, y1, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su0, sv1,
+        ))
+        faces += 1
+
+    if vis_back:
+        v_extend((
+            x0, y0, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su0, sv0,
+            x1, y0, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su1, sv0,
+            x1, y1, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su1, sv1,
+            x0, y1, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su0, sv1,
+        ))
+        faces += 1
+
+    return faces
+
+
+def build_chunk_mesh_from_storage(cx: int, cz: int, chunk_store: ChunkStore) -> PackedChunkMesh:
+    """
+    Zero-dict-lookup chunk mesher backed by compact 16x64x16 bytearray ChunkColumns.
+    Emits canonical CCW quad vertices directly into an interleaved p3f,c4f,t2f buffer.
+    """
+    col = chunk_store.get_column(cx, cz)
+    if col is None or (col.non_empty_count == 0 and not col.overflow):
+        return PackedChunkMesh(
+            cx=cx,
+            cz=cz,
+            vertex_buffer=array('f'),
+            indices=memoryview(_QUAD_INDEX_CACHE)[:0],
+            vertex_count=0,
+            visible_face_count=0,
+            source_block_count=0,
+        )
+
+    uv_by_id = _sync_uv_bounds_table()
+    uv_len = len(uv_by_id)
+    default_uv = _DEFAULT_UV_BOUNDS
+
+    blocks = col.blocks
+    xm_col = chunk_store.get_column(cx - 1, cz)
+    xp_col = chunk_store.get_column(cx + 1, cz)
+    zm_col = chunk_store.get_column(cx, cz - 1)
+    zp_col = chunk_store.get_column(cx, cz + 1)
+    xm_b = xm_col.blocks if xm_col is not None else None
+    xp_b = xp_col.blocks if xp_col is not None else None
+    zm_b = zm_col.blocks if zm_col is not None else None
+    zp_b = zp_col.blocks if zp_col is not None else None
+
+    vbuf = array('f')
+    v_extend = vbuf.extend
+    visible_faces = 0
+
+    col_overflow = col.overflow if col.overflow else None
+    wx_base = cx << 4
+    wz_base = cz << 4
+    min_y_idx = max(0, col.min_y_idx)
+    max_y_idx = min(CHUNK_HEIGHT - 1, col.max_y_idx)
+
+    b_count = blocks.count
+    for y_idx in range(min_y_idx, max_y_idx + 1):
+        y_off = y_idx << 8
+        air_in_slice = b_count(b'\x00', y_off, y_off + 256)
+        if air_in_slice == 256:
+            continue
+        slice_full_interior = (
+            air_in_slice == 0
+            and 0 < y_idx < CHUNK_HEIGHT - 1
+            and b_count(b'\x00', y_off - 256, y_off) == 0
+            and b_count(b'\x00', y_off + 256, y_off + 512) == 0
+        )
+        wy = y_idx + CHUNK_MIN_Y
+        check_top_ov = (y_idx == CHUNK_HEIGHT - 1)
+        check_bot_ov = (y_idx == 0)
+        for lz in range(16):
+            wz = wz_base + lz
+            yz_off = y_off | (lz << 4)
+            lx_iter = (0, 15) if (slice_full_interior and 0 < lz < 15) else range(16)
+            for lx in lx_iter:
+                idx = yz_off | lx
+                b_id = blocks[idx]
+                if not b_id:
+                    continue
+
+                wx = wx_base + lx
+                vis_top = (
+                    (col_overflow is None or (wx, CHUNK_MAX_Y, wz) not in col_overflow)
+                    if check_top_ov
+                    else (blocks[idx + 256] == 0)
+                )
+                vis_bot = (
+                    (col_overflow is None or (wx, CHUNK_MIN_Y - 1, wz) not in col_overflow)
+                    if check_bot_ov
+                    else (blocks[idx - 256] == 0)
+                )
+                vis_left = (blocks[idx - 1] == 0) if lx > 0 else (xm_b is None or xm_b[idx + 15] == 0)
+                vis_right = (blocks[idx + 1] == 0) if lx < 15 else (xp_b is None or xp_b[idx - 15] == 0)
+                vis_front = (blocks[idx + 16] == 0) if lz < 15 else (zp_b is None or zp_b[idx - 240] == 0)
+                vis_back = (blocks[idx - 16] == 0) if lz > 0 else (zm_b is None or zm_b[idx + 240] == 0)
+
+                if not (vis_top or vis_bot or vis_left or vis_right or vis_front or vis_back):
+                    continue
+
+                uv_bounds = uv_by_id[b_id] if b_id < uv_len else default_uv
+                x0 = wx - 0.5
+                x1 = wx + 0.5
+                y0 = wy - 0.5
+                y1 = wy + 0.5
+                z0 = wz - 0.5
+                z1 = wz + 0.5
+
+                if vis_top:
+                    u0, v0, u1, v1 = uv_bounds[0]
+                    v_extend((
+                        x0, y1, z0, _CT_R, _CT_G, _CT_B, _CT_A, u0, v0,
+                        x1, y1, z0, _CT_R, _CT_G, _CT_B, _CT_A, u1, v0,
+                        x1, y1, z1, _CT_R, _CT_G, _CT_B, _CT_A, u1, v1,
+                        x0, y1, z1, _CT_R, _CT_G, _CT_B, _CT_A, u0, v1,
+                    ))
+                    visible_faces += 1
+
+                if vis_bot:
+                    u0, v0, u1, v1 = uv_bounds[1]
+                    v_extend((
+                        x0, y0, z1, _CB_R, _CB_G, _CB_B, _CB_A, u0, v0,
+                        x1, y0, z1, _CB_R, _CB_G, _CB_B, _CB_A, u1, v0,
+                        x1, y0, z0, _CB_R, _CB_G, _CB_B, _CB_A, u1, v1,
+                        x0, y0, z0, _CB_R, _CB_G, _CB_B, _CB_A, u0, v1,
+                    ))
+                    visible_faces += 1
+
+                su0, sv0, su1, sv1 = uv_bounds[2]
+                if vis_left:
+                    v_extend((
+                        x0, y0, z1, _CX_R, _CX_G, _CX_B, _CX_A, su0, sv0,
+                        x0, y0, z0, _CX_R, _CX_G, _CX_B, _CX_A, su1, sv0,
+                        x0, y1, z0, _CX_R, _CX_G, _CX_B, _CX_A, su1, sv1,
+                        x0, y1, z1, _CX_R, _CX_G, _CX_B, _CX_A, su0, sv1,
+                    ))
+                    visible_faces += 1
+
+                if vis_right:
+                    v_extend((
+                        x1, y0, z0, _CX_R, _CX_G, _CX_B, _CX_A, su0, sv0,
+                        x1, y0, z1, _CX_R, _CX_G, _CX_B, _CX_A, su1, sv0,
+                        x1, y1, z1, _CX_R, _CX_G, _CX_B, _CX_A, su1, sv1,
+                        x1, y1, z0, _CX_R, _CX_G, _CX_B, _CX_A, su0, sv1,
+                    ))
+                    visible_faces += 1
+
+                if vis_front:
+                    v_extend((
+                        x1, y0, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su0, sv0,
+                        x0, y0, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su1, sv0,
+                        x0, y1, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su1, sv1,
+                        x1, y1, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su0, sv1,
+                    ))
+                    visible_faces += 1
+
+                if vis_back:
+                    v_extend((
+                        x0, y0, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su0, sv0,
+                        x1, y0, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su1, sv0,
+                        x1, y1, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su1, sv1,
+                        x0, y1, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, su0, sv1,
+                    ))
+                    visible_faces += 1
+
+    if col_overflow is not None:
+        get_bid = chunk_store.get_block_id
+        for (wx, wy, wz), b_id in col_overflow.items():
+            if not b_id:
+                continue
+            vis_top = get_bid(wx, wy + 1, wz) == 0
+            vis_bot = get_bid(wx, wy - 1, wz) == 0
+            vis_left = get_bid(wx - 1, wy, wz) == 0
+            vis_right = get_bid(wx + 1, wy, wz) == 0
+            vis_front = get_bid(wx, wy, wz + 1) == 0
+            vis_back = get_bid(wx, wy, wz - 1) == 0
+            if not (vis_top or vis_bot or vis_left or vis_right or vis_front or vis_back):
+                continue
+            uv_bounds = uv_by_id[b_id] if b_id < uv_len else default_uv
+            visible_faces += _emit_storage_block_faces(
+                v_extend, wx, wy, wz, uv_bounds,
+                vis_top, vis_bot, vis_left, vis_right, vis_front, vis_back,
+            )
+
+    return PackedChunkMesh(
+        cx=cx,
+        cz=cz,
+        vertex_buffer=vbuf,
+        indices=_get_quad_indices(visible_faces),
+        vertex_count=visible_faces * 4,
+        visible_face_count=visible_faces,
+        source_block_count=col.non_empty_count + len(col.overflow),
     )
 
 

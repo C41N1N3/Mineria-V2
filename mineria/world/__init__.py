@@ -11,9 +11,31 @@ from mineria.world.coordinates import (
     get_neighbor_chunk_coords,
 )
 from mineria.world.noise import FastPerlin2D
+from mineria.world.chunk_storage import (
+    CHUNK_MIN_Y,
+    CHUNK_HEIGHT,
+    CHUNK_MAX_Y,
+    CHUNK_VOLUME,
+    AIR_ID,
+    BLOCK_TO_ID,
+    ID_TO_BLOCK,
+    register_block_id,
+    ChunkColumn,
+    ChunkStore,
+)
 
 __all__ = [
     "CHUNK_SIZE",
+    "CHUNK_MIN_Y",
+    "CHUNK_HEIGHT",
+    "CHUNK_MAX_Y",
+    "CHUNK_VOLUME",
+    "AIR_ID",
+    "BLOCK_TO_ID",
+    "ID_TO_BLOCK",
+    "register_block_id",
+    "ChunkColumn",
+    "ChunkStore",
     "FastPerlin2D",
     "get_chunk_coord",
     "chunk_to_world_bounds",

@@ -33,8 +33,10 @@ if str(REPO_ROOT) not in sys.path:
 from mineria.rendering.mesh_builder import (
     build_chunk_mesh_buffers,
     build_chunk_mesh_data,
+    build_chunk_mesh_from_storage,
     FACE_NORMALS,
 )
+from mineria.world.chunk_storage import ChunkStore
 from mineria.blocks.registry import BLOCK_UVS, DEFAULT_BLOCK_UVS, FACE_COLORS
 
 
@@ -440,6 +442,77 @@ class TestMeshBuilder(unittest.TestCase):
         self.assertEqual(len(held_view), 6 * 6)
         self.assertGreater(large.visible_face_count, 4096)
         self.assertEqual(len(large.indices), large.visible_face_count * 6)
+
+    def test_16_storage_mesher_matches_mesh_data(self):
+        """16. build_chunk_mesh_from_storage matches ChunkMeshData across hills, negative seams, and overflow Y."""
+        world = {}
+        store = ChunkStore()
+
+        def put(x, y, z, b):
+            world[(x, y, z)] = b
+            store.set_block(x, y, z, b)
+
+        # (a) Representative 16x16 terrain chunk (0, 0) with hill
+        for x in range(16):
+            for z in range(16):
+                put(x, -8, z, 'bedrock')
+                for y in range(-7, 0):
+                    put(x, y, z, 'stone')
+                put(x, 0, z, 'dirt')
+                put(x, 1, z, 'grass')
+        for x in range(4, 12):
+            for z in range(4, 12):
+                put(x, 2, z, 'grass')
+                put(x, 1, z, 'dirt')
+
+        # (b) Negative chunk (-1, -1) with seam neighbors in (0, -1) and (-1, 0)
+        put(-1, 3, -1, 'stone')
+        put(0, 3, -1, 'dirt')
+        put(-1, 3, 0, 'grass')
+        put(-16, 4, -16, 'wood')
+
+        # (c) Overflow block outside [-16, 48)
+        put(5, 55, 5, 'leaves')
+
+        def quads_from_mesh_data(md):
+            quads = set()
+            for f in range(md.visible_face_count):
+                b = f * 4
+                quad = tuple(
+                    (
+                        tuple(round(v, 5) for v in md.vertices[b + k]),
+                        tuple(round(c, 5) for c in md.colors[b + k]),
+                        tuple(round(u, 5) for u in md.uvs[b + k]),
+                    )
+                    for k in range(4)
+                )
+                quads.add(quad)
+            return quads
+
+        def quads_from_packed(pk):
+            vbuf = pk.vertex_buffer
+            quads = set()
+            for f in range(pk.visible_face_count):
+                b = f * 4
+                quad = tuple(
+                    (
+                        (round(vbuf[(b + k) * 9], 5), round(vbuf[(b + k) * 9 + 1], 5), round(vbuf[(b + k) * 9 + 2], 5)),
+                        (round(vbuf[(b + k) * 9 + 3], 5), round(vbuf[(b + k) * 9 + 4], 5), round(vbuf[(b + k) * 9 + 5], 5), round(vbuf[(b + k) * 9 + 6], 5)),
+                        (round(vbuf[(b + k) * 9 + 7], 5), round(vbuf[(b + k) * 9 + 8], 5)),
+                    )
+                    for k in range(4)
+                )
+                quads.add(quad)
+            return quads
+
+        for cx, cz in ((0, 0), (-1, -1), (0, -1), (-1, 0)):
+            ref = build_chunk_mesh_data(cx, cz, world, deterministic_sort=True)
+            packed = build_chunk_mesh_from_storage(cx, cz, store)
+            self.assertEqual(packed.visible_face_count, ref.visible_face_count)
+            self.assertEqual(packed.vertex_count, ref.vertex_count)
+            self.assertEqual(len(packed.vertex_view), ref.vertex_count)
+            self.assertEqual(len(packed.indices), ref.visible_face_count * 6)
+            self.assertEqual(quads_from_packed(packed), quads_from_mesh_data(ref))
 
 
 if __name__ == '__main__':

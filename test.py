@@ -649,7 +649,10 @@ def run_integration_tests(tc: TestCollector):
     import Mineria
 
     def _test_ray_003():
-        prev_block = Mineria.world.get((0, 6, 0))
+        probe_coords = [(0, 6, 0), (0, 7, 0), (0, 8, 0)]
+        saved_blocks = {coord: Mineria.world[coord] for coord in probe_coords if coord in Mineria.world}
+        for coord in probe_coords:
+            Mineria.del_block(*coord)
         Mineria.set_block(0, 6, 0, 'stone')
         try:
             hit = Mineria.voxel_raycast(Mineria.Vec3(0, 8, 0), Mineria.Vec3(0, -1, 0), 5.0, world_dict=Mineria.world)
@@ -658,8 +661,10 @@ def run_integration_tests(tc: TestCollector):
             Mineria.rebuild_chunks_around(hit['block'])
             assert (0, 6, 0) not in Mineria.world
         finally:
-            if prev_block is not None:
-                Mineria.set_block(0, 6, 0, prev_block)
+            for coord in probe_coords:
+                Mineria.del_block(*coord)
+            for coord, btype in saved_blocks.items():
+                Mineria.set_block(*coord, btype)
             Mineria.rebuild_chunks_around((0, 6, 0))
 
         # Verify melee wall occlusion clamp & bedrock preservation
