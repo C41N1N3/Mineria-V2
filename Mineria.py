@@ -39,6 +39,7 @@ from mineria.persistence import (
     load_player_state,
     save_player_state,
 )
+from mineria.crafting import CraftingEngine, CraftingStation
 
 logger = get_logger("engine")
 
@@ -1369,6 +1370,27 @@ def update():
         _last_coord_text = new_coord_text
         coord_text.text = new_coord_text
 
+def get_active_crafting_station():
+    if player_inventory.has_item("crafting_table", 1):
+        return CraftingStation.CRAFTING_TABLE
+    return CraftingStation.HAND
+
+
+def craft_recipe(recipe_id, times=1):
+    station = get_active_crafting_station()
+    result = CraftingEngine.craft(player_inventory, recipe_id, station=station, times=times)
+    if result.success:
+        update_held_item()
+        if player is not None:
+            FloatingCombatText(
+                f"CRAFTED {result.output_item_id.upper()} x{result.crafted_count}",
+                player.position + Vec3(0, 1.8, 0),
+                color.cyan,
+                scale=1.4,
+            )
+    return result
+
+
 def input(key):
     global selected_block_idx
     
@@ -1381,6 +1403,11 @@ def input(key):
     elif key == 'scroll down':
         selected_block_idx = player_inventory.scroll_slot(1)
         update_held_item()
+    elif key == 'c':
+        station = get_active_crafting_station()
+        craftable = CraftingEngine.list_craftable(player_inventory, station=station)
+        if craftable:
+            craft_recipe(craftable[0].recipe_id)
     elif key == 'f5':
         save_game()
         if player is not None:
@@ -1397,7 +1424,8 @@ def input(key):
         hit_mob = find_melee_target(camera.world_position, camera.forward, mob_reach, active_mobs)
                     
         if hit_mob:
-            weapon_damage = 14
+            sel = player_inventory.selected_stack
+            weapon_damage = sel.item_def.damage if (sel is not None and sel.item_def.damage > 0) else 14
             kb_dir = camera.forward
             hit_mob.take_damage(weapon_damage, kb_dir)
             return
