@@ -30,6 +30,7 @@ from mineria.entities.combat import calculate_damage_mitigation, calculate_knock
 from mineria.core.logger import get_logger
 from mineria.rendering.atlas_shader import create_voxel_tiling_shader, load_atlas_texture_array
 from mineria.rendering.mesh_builder import build_chunk_mesh_greedy
+from mineria.inventory import block_drop_item_id, create_starter_inventory
 
 logger = get_logger("engine")
 
@@ -39,7 +40,8 @@ atlas = None
 chunk_tile_array = None
 chunk_tiling_shader = None
 
-selected_block_idx = 0
+player_inventory = create_starter_inventory()
+selected_block_idx = player_inventory.selected_slot
 
 def rgb255(r, g, b, a=1.0):
     return color.rgba(r / 255.0, g / 255.0, b / 255.0, a if a <= 1.0 else a / 255.0)
@@ -519,8 +521,11 @@ class TerrariaDrop(Entity):
         self.y = self.base_y + math.sin(self.age * 4.0) * 0.1
 
         if player is not None and distance(self.position, player.position) < 1.6:
-            FloatingCombatText(f"+1 {self.item_name}", player.position + Vec3(0, 1.8, 0), color.lime, scale=1.3)
-            self._despawn()
+            overflow = player_inventory.add_item(self.item_name, 1)
+            if overflow == 0:
+                FloatingCombatText(f"+1 {self.item_name}", player.position + Vec3(0, 1.8, 0), color.lime, scale=1.3)
+                update_held_item()
+                self._despawn()
 
 active_drops = []
 
@@ -1266,15 +1271,28 @@ def make_cube_mesh(tex_data):
     return Mesh(vertices=verts, triangles=tris, uvs=uvs, colors=colors, mode='triangle')
 
 def update_held_item():
-    current_name = BLOCK_LIST[selected_block_idx]
+    stack = player_inventory.selected_stack
+    slot_num = player_inventory.selected_slot + 1
+    if stack is None:
+        if hud_text is not None:
+            hud_text.text = f"[{slot_num}] EMPTY"
+        if held_item is not None:
+            held_item.enabled = False
+        return
+
     if hud_text is not None:
-        hud_text.text = f"Selected: {current_name.upper()}"
-    if current_name not in held_item_mesh_cache:
-        tex_data = BLOCK_TEXTURES.get(current_name, BLOCK_TEXTURES['stone'])
-        held_item_mesh_cache[current_name] = make_cube_mesh(tex_data)
+        hud_text.text = f"[{slot_num}] {stack.item_def.display_name.upper()} x{stack.count}"
+    block_name = stack.item_def.placeable_block
     if held_item is not None:
-        held_item.model = held_item_mesh_cache[current_name]
-        held_item.texture = atlas
+        if block_name is None:
+            held_item.enabled = False
+        else:
+            if block_name not in held_item_mesh_cache:
+                tex_data = BLOCK_TEXTURES.get(block_name, BLOCK_TEXTURES['stone'])
+                held_item_mesh_cache[block_name] = make_cube_mesh(tex_data)
+            held_item.model = held_item_mesh_cache[block_name]
+            held_item.texture = atlas
+            held_item.enabled = True
 
 def arm_swing():
     held_item.position = Vec2(0.55, -0.35)
@@ -1341,15 +1359,13 @@ def input(key):
     global selected_block_idx
     
     if key in ['1', '2', '3', '4', '5', '6', '7', '8', '9']:
-        num = int(key) - 1
-        if num < len(BLOCK_LIST):
-            selected_block_idx = num
-            update_held_item()
+        selected_block_idx = player_inventory.select_slot(int(key) - 1)
+        update_held_item()
     elif key == 'scroll up':
-        selected_block_idx = (selected_block_idx - 1) % len(BLOCK_LIST)
+        selected_block_idx = player_inventory.scroll_slot(-1)
         update_held_item()
     elif key == 'scroll down':
-        selected_block_idx = (selected_block_idx + 1) % len(BLOCK_LIST)
+        selected_block_idx = player_inventory.scroll_slot(1)
         update_held_item()
     elif key == 'escape':
         application.quit()
@@ -1371,8 +1387,13 @@ def input(key):
             target_pos = block_hit['block']
             b_id = chunk_store.get_block_id(*target_pos)
             if b_id != 0 and b_id != _ID_BEDROCK:
+                mined_name = chunk_store.get_block_name(*target_pos)
                 del_block(*target_pos)
                 rebuild_chunks_around(target_pos)
+                drop_id = block_drop_item_id(mined_name) if mined_name else None
+                if drop_id is not None:
+                    player_inventory.add_item(drop_id, 1)
+                    update_held_item()
                 
     elif key == 'right mouse down':
         arm_swing()
@@ -1384,9 +1405,12 @@ def input(key):
                 hit['block'][1] + norm[1],
                 hit['block'][2] + norm[2]
             )
-            if can_place_block_at(place_pos, player):
-                set_block(*place_pos, BLOCK_LIST[selected_block_idx])
+            place_block = player_inventory.selected_block
+            if place_block is not None and can_place_block_at(place_pos, player):
+                set_block(*place_pos, place_block)
+                player_inventory.consume_selected(1)
                 rebuild_chunks_around(place_pos)
+                update_held_item()
 
 # ---------------------------------------------------------
 # 9. UI & Runtime Bootstrap
