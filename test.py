@@ -714,8 +714,20 @@ def run_integration_tests(tc: TestCollector):
 
 def run_persistence_tests(tc: TestCollector):
     print("\n=== Running Persistence Tests ===")
-    tc.record_test("Persistence", "SAVE-001", "World save serialization to disk", "NOT TESTED", 0.0, "Scheduled for Milestone B")
-    tc.record_test("Persistence", "SAVE-002", "Player inventory & stat serialization", "NOT TESTED", 0.0, "Scheduled for Milestone B")
+
+    def _run_persistence_suite():
+        import io
+        import unittest
+        from tests.test_persistence import TestPersistence
+
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestPersistence)
+        stream = io.StringIO()
+        result = unittest.TextTestRunner(stream=stream, verbosity=0).run(suite)
+        assert result.wasSuccessful(), f"Persistence suite failed:\n{stream.getvalue()}"
+        return f"{result.testsRun}/{result.testsRun} persistence tests passed (atomic writes, checksums, backups, recovery)"
+
+    tc.run_case("Persistence", "SAVE-001", "World save serialization to disk", _run_persistence_suite)
+    tc.run_case("Persistence", "SAVE-002", "Player inventory & stat serialization", _run_persistence_suite)
 
 
 def run_benchmarks(tc: TestCollector):

@@ -31,6 +31,14 @@ from mineria.core.logger import get_logger
 from mineria.rendering.atlas_shader import create_voxel_tiling_shader, load_atlas_texture_array
 from mineria.rendering.mesh_builder import build_chunk_mesh_greedy
 from mineria.inventory import block_drop_item_id, create_starter_inventory
+from mineria.persistence import (
+    PlayerState,
+    SaveCorruptionError,
+    WorldMetadata,
+    WorldSaveManager,
+    load_player_state,
+    save_player_state,
+)
 
 logger = get_logger("engine")
 
@@ -58,6 +66,10 @@ chunks = {}
 generated_chunks = set()
 chunk_build_queue = []  # Time-sliced queue for background chunk generation
 queued_chunk_set = set()
+SAVES_ROOT = PROJECT_DIR / "saves"
+ACTIVE_WORLD_DIR = SAVES_ROOT / "default"
+save_manager = WorldSaveManager(ACTIVE_WORLD_DIR)
+dirty_chunks = set()
 
 _ID_GRASS = BLOCK_TO_ID['grass']
 _ID_DIRT = BLOCK_TO_ID['dirt']
@@ -77,9 +89,11 @@ tree_noise = FastPerlin2D(octaves=2, seed=seed_val + 2)
 
 def set_block(x, y, z, block):
     chunk_store.set_block(x, y, z, block)
+    dirty_chunks.add(get_chunk_coord(x, z))
 
 def del_block(x, y, z):
     chunk_store.del_block(x, y, z)
+    dirty_chunks.add(get_chunk_coord(x, z))
 
 _terrain_height_cache = {}
 
@@ -1367,7 +1381,12 @@ def input(key):
     elif key == 'scroll down':
         selected_block_idx = player_inventory.scroll_slot(1)
         update_held_item()
+    elif key == 'f5':
+        save_game()
+        if player is not None:
+            FloatingCombatText("SAVED!", player.position + Vec3(0, 1.8, 0), color.cyan, scale=1.5)
     elif key == 'escape':
+        save_game()
         application.quit()
         
     if key == 'left mouse down':
@@ -1465,6 +1484,50 @@ def _init_hud_and_atmosphere() -> None:
     Text(text="Terraria Health:", position=window.top_right + Vec2(-0.32, -0.035), scale=1.0, color=color.white)
     Text(text="1-9: Select Block | Left Click: Attack / Mine | Right Click: Place", position=window.bottom_left + Vec2(0.04, 0.04), scale=0.9, color=color.light_gray)
     Text(text="ESC: Quit", position=window.bottom_left + Vec2(0.04, 0.08), scale=0.8, color=color.dark_gray)
+
+
+def save_game(world_name="Default World"):
+    if player is None:
+        return
+    meta = WorldMetadata(
+        world_name=world_name,
+        seed=seed_val,
+        time_of_day=time_of_day,
+        spawn_position=(player.x, player.y, player.z),
+    )
+    chunks_to_write = dirty_chunks if save_manager.metadata_path.exists() else None
+    written = save_manager.save_world(meta, chunk_store, dirty_chunks=chunks_to_write)
+    dirty_chunks.clear()
+
+    p_state = PlayerState(
+        position=(player.x, player.y, player.z),
+        rotation_y=player.rotation_y,
+        camera_pitch=player.camera_pivot.rotation_x,
+        hp=player_hp,
+        max_hp=player_max_hp,
+        defense=player_defense,
+        inventory=player_inventory,
+    )
+    save_player_state(ACTIVE_WORLD_DIR, p_state)
+    logger.info("Saved world (%d chunks) and player state to %s", written, ACTIVE_WORLD_DIR)
+
+
+def load_saved_world_into_store():
+    """Returns (WorldMetadata, PlayerState | None) if a valid save exists, else (None, None)."""
+    if not save_manager.metadata_path.exists():
+        return None, None
+    try:
+        meta, _ = save_manager.load_world(chunk_store)
+        for coord in chunk_store.columns:
+            generated_chunks.add(coord)
+        try:
+            p_state = load_player_state(ACTIVE_WORLD_DIR)
+        except SaveCorruptionError:
+            p_state = None
+        return meta, p_state
+    except SaveCorruptionError as exc:
+        logger.error("Failed to load save at %s: %s", ACTIVE_WORLD_DIR, exc)
+        return None, None
 
 
 def _init_initial_world() -> None:

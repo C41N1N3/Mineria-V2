@@ -36,6 +36,9 @@ quad_test*.jpg
 test_render*.jpg
 winding_test*.jpg
 
+# Local runtime saves
+saves/
+
 # Local wiki staging (published separately to Mineria-V2.wiki.git)
 Wiki/
 
