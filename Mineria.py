@@ -30,7 +30,7 @@ from mineria.entities.combat import calculate_damage_mitigation, calculate_knock
 from mineria.core.logger import get_logger
 from mineria.rendering.atlas_shader import create_voxel_tiling_shader, load_atlas_texture_array
 from mineria.rendering.mesh_builder import build_chunk_mesh_greedy
-from mineria.inventory import block_drop_item_id, create_starter_inventory
+from mineria.inventory import create_starter_inventory
 from mineria.persistence import (
     PlayerState,
     SaveCorruptionError,
@@ -40,6 +40,7 @@ from mineria.persistence import (
     save_player_state,
 )
 from mineria.crafting import CraftingEngine, CraftingStation
+from mineria.tools import MiningSession, resolve_mining_drop
 
 logger = get_logger("engine")
 
@@ -51,6 +52,7 @@ chunk_tiling_shader = None
 
 player_inventory = create_starter_inventory()
 selected_block_idx = player_inventory.selected_slot
+mining_session = MiningSession()
 
 def rgb255(r, g, b, a=1.0):
     return color.rgba(r / 255.0, g / 255.0, b / 255.0, a if a <= 1.0 else a / 255.0)
@@ -1364,7 +1366,28 @@ def update():
         update_frustum_culling(force=False)
     update_day_night()
     update_mob_spawner()
-    
+
+    if held_keys['left mouse'] and player is not None:
+        block_hit = voxel_raycast(camera.world_position, camera.forward, max_distance=6.0, world_dict=chunk_store)
+        if block_hit:
+            target_pos = block_hit['block']
+            block_name = chunk_store.get_block_name(*target_pos)
+            sel = player_inventory.selected_stack
+            tool_id = sel.item_id if sel is not None else None
+            if block_name is not None:
+                broken, _progress = mining_session.tick(dt, target_pos, block_name, tool_id)
+                if broken:
+                    del_block(*target_pos)
+                    rebuild_chunks_around(target_pos)
+                    drop_id = resolve_mining_drop(block_name, tool_id)
+                    if drop_id is not None:
+                        player_inventory.add_item(drop_id, 1)
+                        update_held_item()
+        else:
+            mining_session.reset()
+    elif mining_session.active:
+        mining_session.reset()
+
     new_coord_text = f"XYZ: {int(player.x)}, {int(player.y)}, {int(player.z)} | Chunks: {_rendered_chunk_count}/{len(chunks)} | Active Mobs: {len(active_mobs)}"
     if new_coord_text != _last_coord_text:
         _last_coord_text = new_coord_text
@@ -1429,18 +1452,6 @@ def input(key):
             kb_dir = camera.forward
             hit_mob.take_damage(weapon_damage, kb_dir)
             return
-            
-        if block_hit:
-            target_pos = block_hit['block']
-            b_id = chunk_store.get_block_id(*target_pos)
-            if b_id != 0 and b_id != _ID_BEDROCK:
-                mined_name = chunk_store.get_block_name(*target_pos)
-                del_block(*target_pos)
-                rebuild_chunks_around(target_pos)
-                drop_id = block_drop_item_id(mined_name) if mined_name else None
-                if drop_id is not None:
-                    player_inventory.add_item(drop_id, 1)
-                    update_held_item()
                 
     elif key == 'right mouse down':
         arm_swing()
