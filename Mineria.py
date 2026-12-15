@@ -29,6 +29,7 @@ from mineria.world.generator import WorldGenerator
 from mineria.world.lifecycle import ChunkLifecycleManager
 from mineria.world.time_cycle import DayNightCycle
 from mineria.entities.spawner import SpawnDirector
+from mineria.entities.boss import BossEncounterManager
 from mineria.rendering.mesh_scheduler import ChunkMeshScheduler
 from mineria.physics.raycast import voxel_raycast, set_default_world
 from mineria.entities.combat import calculate_damage_mitigation, calculate_knockback
@@ -953,6 +954,7 @@ _last_time_hud_text = ""
 
 day_cycle = DayNightCycle(time_of_day=0.25)
 spawn_director = SpawnDirector(max_active_mobs=12)
+boss_manager = BossEncounterManager()
 
 def update_day_night():
     global time_of_day, _last_sky_rgb, _last_time_hud_text
@@ -1319,6 +1321,19 @@ def update():
         update_frustum_culling(force=False)
     update_day_night()
     update_mob_spawner()
+    if boss_manager.active_boss is not None and player is not None:
+        boss_res = boss_manager.step(
+            (player.x, player.y, player.z),
+            dt,
+            is_night=day_cycle.snapshot().is_night,
+            solid_fn=lambda ix, iy, iz: chunk_store.get_block_id(ix, iy, iz) != 0,
+        )
+        if boss_res is not None:
+            if boss_res.banner_event:
+                FloatingCombatText(boss_res.banner_event, player.position + Vec3(0, 2.2, 0), color.gold, scale=1.8)
+            if boss_res.defeated:
+                for item_id, qty in boss_res.loot_drops:
+                    TerrariaDrop(item_id, player.position + Vec3(0, 1.0, 0), count=qty)
 
     if held_keys['left mouse'] and player is not None:
         block_hit = voxel_raycast(camera.world_position, camera.forward, max_distance=6.0, world_dict=chunk_store)
@@ -1425,6 +1440,21 @@ def input(key):
             return
                 
     elif key == 'right mouse down':
+        sel = player_inventory.selected_stack
+        if sel is not None and sel.item_id in ("suspicious_lens", "royal_gel_crown"):
+            boss_id = "abyssal_watcher" if sel.item_id == "suspicious_lens" else "gelatinous_monarch"
+            boss, banner = boss_manager.summon(
+                boss_id,
+                (player.x, player.y, player.z),
+                is_night=day_cycle.snapshot().is_night,
+                inventory=player_inventory,
+                consume_item=True,
+                difficulty=game_config.difficulty,
+            )
+            if banner and player is not None:
+                FloatingCombatText(banner, player.position + Vec3(0, 2.2, 0), color.gold, scale=1.8)
+            update_held_item()
+            return
         arm_swing()
         hit = voxel_raycast(camera.world_position, camera.forward, max_distance=6.0, world_dict=chunk_store)
         if hit:
