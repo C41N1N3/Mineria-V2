@@ -42,9 +42,11 @@ from mineria.entities.attack import (
 from mineria.entities.gear import DamageType, EquipmentLoadout, get_weapon_spec
 from mineria.core.logger import get_logger
 from mineria.core.config import ConfigManager
+from mineria.core.session import GameSession
 from mineria.ui.hud_viewmodel import HudViewModel
 from mineria.rendering.atlas_shader import create_voxel_tiling_shader, load_atlas_texture_array
 from mineria.rendering.mesh_builder import build_chunk_mesh_greedy
+from mineria.rendering.fluid_mesher import build_fluid_chunk_mesh, sort_transparent_indices
 from mineria.inventory import create_starter_inventory
 from mineria.persistence import (
     PlayerState,
@@ -66,10 +68,6 @@ atlas = None
 chunk_tile_array = None
 chunk_tiling_shader = None
 
-player_inventory = create_starter_inventory()
-selected_block_idx = player_inventory.selected_slot
-mining_session = MiningSession()
-
 def rgb255(r, g, b, a=1.0):
     return color.rgba(r / 255.0, g / 255.0, b / 255.0, a if a <= 1.0 else a / 255.0)
 
@@ -78,19 +76,34 @@ def rgb255(r, g, b, a=1.0):
 # ---------------------------------------------------------
 RENDER_DISTANCE = 4     # Dynamic 9x9 chunk world with camera frustum culling
 
-chunk_store = ChunkStore()
-world = WorldView(chunk_store)
-set_default_world(chunk_store)
-chunks = {}
-generated_chunks = set()
-chunk_build_queue = []  # Time-sliced queue for background chunk generation
-queued_chunk_set = set()
 SAVES_ROOT = PROJECT_DIR / "saves"
 ACTIVE_WORLD_DIR = SAVES_ROOT / "default"
 config_manager = ConfigManager(SAVES_ROOT / "config.json")
 game_config = config_manager.load()
 save_manager = WorldSaveManager(ACTIVE_WORLD_DIR)
+
+seed_val = random.randint(1000, 99999)
+game_session = GameSession(
+    world_name="Default World",
+    seed=seed_val,
+    config_manager=config_manager,
+    enable_profiler=game_config.show_debug_hud,
+)
+
+# Shared single-source-of-truth subsystem references from GameSession
+chunk_store = game_session.chunk_store
+world = WorldView(chunk_store)
+set_default_world(chunk_store)
+chunks = {}
+fluid_chunks = {}
+generated_chunks = set()
+chunk_build_queue = []  # Time-sliced queue for background chunk generation
+queued_chunk_set = set()
 dirty_chunks = set()
+
+player_inventory = game_session.inventory
+selected_block_idx = player_inventory.selected_slot
+mining_session = game_session.mining
 
 _ID_GRASS = BLOCK_TO_ID['grass']
 _ID_DIRT = BLOCK_TO_ID['dirt']
@@ -103,26 +116,34 @@ _ID_DIAMOND_ORE = BLOCK_TO_ID['diamond_ore']
 _ID_WOOD = BLOCK_TO_ID['wood']
 _ID_LEAVES = BLOCK_TO_ID['leaves']
 
-seed_val = random.randint(1000, 99999)
 noise_base = FastPerlin2D(octaves=2, seed=seed_val)
 noise_detail = FastPerlin2D(octaves=4, seed=seed_val + 1)
 tree_noise = FastPerlin2D(octaves=2, seed=seed_val + 2)
-world_generator = WorldGenerator(seed=seed_val)
-chunk_lifecycle = ChunkLifecycleManager()
-mesh_scheduler = ChunkMeshScheduler(
-    chunk_lifecycle,
-    render_distance=RENDER_DISTANCE,
-    unload_radius=RENDER_DISTANCE + 2,
-)
+world_generator = game_session.generator
+chunk_lifecycle = game_session.lifecycle
+mesh_scheduler = game_session.scheduler
+light_engine = game_session.lighting
+fluid_engine = game_session.fluids
+weather_system = game_session.weather
+particle_pool = game_session.particles
+audio_bus = game_session.audio
+menu_controller = game_session.menu
+frame_profiler = game_session.profiler
 
 def set_block(x, y, z, block):
+    old_block = chunk_store.get_block_name(x, y, z)
     chunk_store.set_block(x, y, z, block)
     dirty_chunks.add(get_chunk_coord(x, z))
+    light_engine.on_block_changed(x, y, z, old_block, block)
+    fluid_engine.on_solid_block_changed(x, y, z)
     mesh_scheduler.notify_block_modified(x, y, z)
 
 def del_block(x, y, z):
+    old_block = chunk_store.get_block_name(x, y, z)
     chunk_store.del_block(x, y, z)
     dirty_chunks.add(get_chunk_coord(x, z))
+    light_engine.on_block_changed(x, y, z, old_block, None)
+    fluid_engine.on_solid_block_changed(x, y, z)
     mesh_scheduler.notify_block_modified(x, y, z)
 
 def get_terrain_height(x, z):
@@ -133,9 +154,49 @@ def generate_chunk_data(cx, cz):
         return
     generated_chunks.add((cx, cz))
     touched_neighbors = world_generator.generate_chunk(cx, cz, chunk_store)
+    light_engine.initialize_chunk(cx, cz)
     for nc in touched_neighbors:
         if nc in chunks and chunks[nc].has_mesh:
             chunks[nc].build_mesh()
+
+
+def upload_fluid_chunk(cx, cz):
+    """Build and upload a transparent fluid mesh for (cx, cz) if any fluid cells exist."""
+    coord = (cx, cz)
+    packed = build_fluid_chunk_mesh(
+        cx,
+        cz,
+        fluid_engine,
+        chunk_store,
+        light_engine=light_engine,
+        sky_ambient=game_session.effective_sky_ambient(),
+    )
+    if packed.is_empty:
+        old_ent = fluid_chunks.pop(coord, None)
+        if old_ent is not None:
+            destroy(old_ent)
+        return
+
+    cam_pos = (camera.world_position.x, camera.world_position.y, camera.world_position.z) if player is not None else (0.0, 0.0, 0.0)
+    indices = sort_transparent_indices(packed, cam_pos)
+    new_mesh = Mesh(
+        vertices=packed.vertex_view,
+        triangles=indices,
+        vertex_buffer=packed.vertex_buffer,
+        vertex_buffer_length=packed.vertex_count,
+        vertex_buffer_format='p3f,c4f,t2f',
+        mode='triangle',
+        static=True,
+    )
+    ent = fluid_chunks.get(coord)
+    if ent is None:
+        ent = Entity(model=new_mesh, double_sided=True)
+        ent.set_transparency(True)
+        ent.setBin("transparent", 0)
+        ent.setDepthWrite(False)
+        fluid_chunks[coord] = ent
+    else:
+        ent.model = new_mesh
 
 # voxel_raycast is imported from mineria.physics.raycast and re-exported above
 
@@ -872,16 +933,10 @@ player_max_hp = 100
 player_hp = 100
 player_defense = 4
 player_iframe_timer = 0.0
-player_equipment = EquipmentLoadout()
-player_attack_cooldown = AttackCooldown()
+player_equipment = game_session.equipment
+player_attack_cooldown = game_session.attack_cooldown
 player_iframes = InvulnerabilityTracker(default_duration=0.65)
-hud_vm = HudViewModel(
-    player_inventory,
-    equipment=player_equipment,
-    config=game_config,
-    hp=player_hp,
-    max_hp=player_max_hp,
-)
+hud_vm = game_session.hud
 
 hurt_vignette = None
 hearts_fg = []
@@ -952,9 +1007,9 @@ sky_box = None
 _last_sky_rgb = None
 _last_time_hud_text = ""
 
-day_cycle = DayNightCycle(time_of_day=0.25)
-spawn_director = SpawnDirector(max_active_mobs=12)
-boss_manager = BossEncounterManager()
+day_cycle = game_session.day_cycle
+spawn_director = game_session.spawn_director
+boss_manager = game_session.boss_manager
 
 def update_day_night():
     global time_of_day, _last_sky_rgb, _last_time_hud_text
@@ -1293,84 +1348,150 @@ def find_melee_target(origin, forward, max_dist, mobs):
 
 
 _last_coord_text = ""
+perf_hud = None
+pause_overlay = None
 
 def update():
     global last_cx, last_cz, player_iframe_timer, _last_coord_text
-    
-    dt = min(time.dt, 0.05)
-    player_iframes.tick(dt)
-    player_attack_cooldown.tick(dt)
-    player_iframe_timer = player_iframes.remaining
-        
-    # Void fall protection: immediately restore player to surface if falling out of world
-    if player.y < -12:
-        rx, sy, rz = find_safe_spawn(player.x, player.z)
-        player.position = Vec3(rx, sy + 0.5, rz)
-        player.y = sy + 0.5
-        player.vy = 0.0
-        player.kb_vx = 0.0
-        player.kb_vz = 0.0
-        player.grounded = True
-        
-    curr_cx, curr_cz = get_chunk_coord(player.x, player.z)
-    if (curr_cx, curr_cz) != (last_cx, last_cz):
-        last_cx, last_cz = curr_cx, curr_cz
-        update_active_chunks()
-    else:
-        process_chunk_queue(max_per_frame=1)
-        update_frustum_culling(force=False)
-    update_day_night()
-    update_mob_spawner()
-    if boss_manager.active_boss is not None and player is not None:
-        boss_res = boss_manager.step(
-            (player.x, player.y, player.z),
-            dt,
-            is_night=day_cycle.snapshot().is_night,
-            solid_fn=lambda ix, iy, iz: chunk_store.get_block_id(ix, iy, iz) != 0,
-        )
-        if boss_res is not None:
-            if boss_res.banner_event:
-                FloatingCombatText(boss_res.banner_event, player.position + Vec3(0, 2.2, 0), color.gold, scale=1.8)
-            if boss_res.defeated:
-                for item_id, qty in boss_res.loot_drops:
-                    TerrariaDrop(item_id, player.position + Vec3(0, 1.0, 0), count=qty)
 
-    if held_keys['left mouse'] and player is not None:
-        block_hit = voxel_raycast(camera.world_position, camera.forward, max_distance=6.0, world_dict=chunk_store)
-        if block_hit:
-            target_pos = block_hit['block']
-            block_name = chunk_store.get_block_name(*target_pos)
-            sel = player_inventory.selected_stack
-            tool_id = sel.item_id if sel is not None else None
-            if block_name is not None:
-                broken, _progress = mining_session.tick(dt, target_pos, block_name, tool_id)
-                if broken:
-                    del_block(*target_pos)
-                    rebuild_chunks_around(target_pos)
-                    drop_id = resolve_mining_drop(block_name, tool_id)
-                    if drop_id is not None:
-                        player_inventory.add_item(drop_id, 1)
-                        update_held_item()
-        else:
+    with frame_profiler.frame():
+        dt = min(time.dt, 0.05)
+
+        # Menu / pause state machine & audio bus tick
+        menu_snap = menu_controller.poll_snapshot()
+        if menu_snap is not None:
+            mouse.locked = menu_snap.mouse_locked
+            mouse.visible = not menu_snap.mouse_locked
+            if pause_overlay is not None:
+                pause_overlay.enabled = menu_snap.simulation_paused
+
+        audio_bus.advance_time(dt)
+        if player is not None:
+            fp = fluid_engine.sample_physics(player.x, player.y, player.z)
+            audio_bus.set_listener(
+                (camera.world_position.x, camera.world_position.y, camera.world_position.z),
+                forward=(camera.forward.x, camera.forward.y, camera.forward.z),
+                up=(camera.up.x, camera.up.y, camera.up.z),
+                submerged=fp.in_fluid,
+            )
+            audio_bus.select_music_track(
+                is_night=day_cycle.snapshot().is_night,
+                boss_active=(boss_manager.active_boss is not None),
+            )
+        audio_bus.flush()
+
+        if menu_controller.simulation_paused:
+            return
+
+        player_iframes.tick(dt)
+        player_attack_cooldown.tick(dt)
+        player_iframe_timer = player_iframes.remaining
+
+        # Void fall protection: immediately restore player to surface if falling out of world
+        if player.y < -12:
+            rx, sy, rz = find_safe_spawn(player.x, player.z)
+            player.position = Vec3(rx, sy + 0.5, rz)
+            player.y = sy + 0.5
+            player.vy = 0.0
+            player.kb_vx = 0.0
+            player.kb_vz = 0.0
+            player.grounded = True
+
+        with frame_profiler.stage("lighting"):
+            if light_engine.pending_updates > 0:
+                _, lit_chunks = light_engine.step(max_nodes=1024)
+                for coord in lit_chunks:
+                    mesh_scheduler.enqueue_mesh(coord)
+
+        with frame_profiler.stage("chunks"):
+            curr_cx, curr_cz = get_chunk_coord(player.x, player.z)
+            if (curr_cx, curr_cz) != (last_cx, last_cz):
+                last_cx, last_cz = curr_cx, curr_cz
+                update_active_chunks()
+            else:
+                process_chunk_queue(max_per_frame=1)
+                update_frustum_culling(force=False)
+
+        with frame_profiler.stage("fluids"):
+            _, fluid_dirty = fluid_engine.step(dt, max_updates=128)
+            for fcx, fcz in fluid_dirty:
+                upload_fluid_chunk(fcx, fcz)
+            if player is not None:
+                fp = fluid_engine.sample_physics(player.x, player.y, player.z)
+                if fp.in_fluid and fp.contact_dps > 0.0:
+                    damage_player(max(1, int(fp.contact_dps * dt)), Vec3(0, 0, 0))
+
+        with frame_profiler.stage("weather_particles"):
+            weather_snap = weather_system.step(dt)
+            if player is not None:
+                biome_id = world_generator.get_biome(int(player.x), int(player.z)).biome_id
+                particle_pool.emit_weather_ambient(
+                    (player.x, player.y, player.z),
+                    weather_system,
+                    biome_id=biome_id,
+                    is_night=day_cycle.snapshot().is_night,
+                    dt_s=dt,
+                )
+            particle_pool.step(dt, chunk_store=chunk_store)
+
+        with frame_profiler.stage("entities"):
+            update_day_night()
+            update_mob_spawner()
+            if boss_manager.active_boss is not None and player is not None:
+                boss_res = boss_manager.step(
+                    (player.x, player.y, player.z),
+                    dt,
+                    is_night=day_cycle.snapshot().is_night,
+                    solid_fn=lambda ix, iy, iz: chunk_store.get_block_id(ix, iy, iz) != 0,
+                )
+                if boss_res is not None:
+                    if boss_res.banner_event:
+                        FloatingCombatText(boss_res.banner_event, player.position + Vec3(0, 2.2, 0), color.gold, scale=1.8)
+                    if boss_res.defeated:
+                        for item_id, qty in boss_res.loot_drops:
+                            TerrariaDrop(item_id, player.position + Vec3(0, 1.0, 0), count=qty)
+
+        if held_keys['left mouse'] and player is not None:
+            block_hit = voxel_raycast(camera.world_position, camera.forward, max_distance=6.0, world_dict=chunk_store)
+            if block_hit:
+                target_pos = block_hit['block']
+                block_name = chunk_store.get_block_name(*target_pos)
+                sel = player_inventory.selected_stack
+                tool_id = sel.item_id if sel is not None else None
+                if block_name is not None:
+                    broken, _progress = mining_session.tick(dt, target_pos, block_name, tool_id)
+                    if broken:
+                        del_block(*target_pos)
+                        particle_pool.emit_block_break(target_pos)
+                        rebuild_chunks_around(target_pos)
+                        drop_id = resolve_mining_drop(block_name, tool_id)
+                        if drop_id is not None:
+                            player_inventory.add_item(drop_id, 1)
+                            update_held_item()
+            else:
+                mining_session.reset()
+        elif mining_session.active:
             mining_session.reset()
-    elif mining_session.active:
-        mining_session.reset()
 
-    hud_vm.update_vitals(player_hp, player_max_hp)
-    hud_vm.update_position(
-        player.x, player.y, player.z,
-        world_generator.get_biome(int(player.x), int(player.z)).display_name,
-    )
-    hud_vm.update_debug_stats(1.0 / max(dt, 1e-4), _rendered_chunk_count, len(chunks))
+        with frame_profiler.stage("hud"):
+            hud_vm.update_vitals(player_hp, player_max_hp)
+            hud_vm.update_position(
+                player.x, player.y, player.z,
+                world_generator.get_biome(int(player.x), int(player.z)).display_name,
+            )
+            hud_vm.update_debug_stats(1.0 / max(dt, 1e-4), _rendered_chunk_count, len(chunks))
 
-    snap = hud_vm.sync()
-    if snap is not None:
-        if "hotbar" in snap.changed_sections and hud_text is not None:
-            hud_text.text = f"[{snap.selected_slot + 1}] {snap.selected_label}"
-        if "coords" in snap.changed_sections and coord_text is not None:
-            coord_text.text = snap.coords_label
-        if "health" in snap.changed_sections:
-            update_hearts_hud()
+            snap = hud_vm.sync()
+            if snap is not None:
+                if "hotbar" in snap.changed_sections and hud_text is not None:
+                    hud_text.text = f"[{snap.selected_slot + 1}] {snap.selected_label}"
+                if "coords" in snap.changed_sections and coord_text is not None:
+                    coord_text.text = snap.coords_label
+                if "health" in snap.changed_sections:
+                    update_hearts_hud()
+
+            if perf_hud is not None and game_config.show_debug_hud:
+                perf_hud.text = frame_profiler.report().format_hud_line()
 
 def get_active_crafting_station():
     if player_inventory.has_item("crafting_table", 1):
@@ -1408,7 +1529,13 @@ def input(key):
     elif key == game_config.keybinds.get("inventory", "e"):
         hud_vm.toggle_inventory()
     elif key == game_config.keybinds.get("debug_hud", "f3"):
-        config_manager.update(show_debug_hud=not game_config.show_debug_hud)
+        new_state = not game_config.show_debug_hud
+        config_manager.update(show_debug_hud=new_state)
+        frame_profiler.enabled = new_state
+        if perf_hud is not None:
+            perf_hud.enabled = new_state
+    elif key == 'p':
+        menu_controller.handle_escape()
     elif key == 'c':
         station = get_active_crafting_station()
         craftable = CraftingEngine.list_craftable(player_inventory, station=station)
@@ -1477,7 +1604,7 @@ def input(key):
 
 def _init_hud_and_atmosphere() -> None:
     """Create skybox, lighting, HUD overlays, health hearts, and held item viewmodel."""
-    global hurt_vignette, sky_box, held_item, hud_text, coord_text, time_hud
+    global hurt_vignette, sky_box, held_item, hud_text, coord_text, time_hud, perf_hud, pause_overlay
     global _last_sky_rgb, _last_time_hud_text, _last_coord_text
 
     _last_sky_rgb = None
@@ -1520,6 +1647,20 @@ def _init_hud_and_atmosphere() -> None:
     hud_text = Text(text="", position=window.top_left + Vec2(0.04, -0.09), scale=1.2, color=color.yellow)
     coord_text = Text(text="", position=window.top_left + Vec2(0.04, -0.14), scale=1.0, color=color.azure)
     time_hud = Text(text="", position=window.top_left + Vec2(0.04, -0.19), scale=1.0, color=color.light_gray)
+    perf_hud = Text(
+        text="",
+        position=window.top_left + Vec2(0.04, -0.24),
+        scale=0.85,
+        color=color.lime,
+        enabled=game_config.show_debug_hud,
+    )
+    pause_overlay = Text(
+        text="PAUSED (Press P to Resume)",
+        origin=(0, 0),
+        scale=2.0,
+        color=color.white,
+        enabled=False,
+    )
 
     Text(text="Terraria Health:", position=window.top_right + Vec2(-0.32, -0.035), scale=1.0, color=color.white)
     Text(text="1-9: Select Block | Left Click: Attack / Mine | Right Click: Place", position=window.bottom_left + Vec2(0.04, 0.04), scale=0.9, color=color.light_gray)
