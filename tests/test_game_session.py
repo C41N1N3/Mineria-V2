@@ -1,6 +1,6 @@
 """
 End-to-end headless integration tests for the unified GameSession facade
-(wiring all 11 Milestone B subsystems without Ursina/Panda3D).
+(wiring all Milestone B & Milestone C subsystems without Ursina/Panda3D).
 """
 
 from pathlib import Path
@@ -11,7 +11,10 @@ import unittest
 
 from mineria.core.config import GameConfig
 from mineria.core.session import GameSession
+from mineria.ui.menu_controller import MenuScreen
+from mineria.world.fluids import FluidKind
 from mineria.world.lifecycle import ChunkState
+from mineria.world.weather import WeatherKind
 
 
 class TestGameSession(unittest.TestCase):
@@ -116,6 +119,7 @@ class TestGameSession(unittest.TestCase):
             session.equipment.equip("iron_chestplate")
             session.day_cycle.set_time(0.70, day_count=3)
             session.boss_manager.defeated_flags.add("defeated_gelatinous_monarch")
+            session.weather.set_weather(WeatherKind.STORM, duration_s=150.0, instant=True)
 
             saved_chunks = session.save(wdir)
             self.assertEqual(saved_chunks, 1)
@@ -128,9 +132,71 @@ class TestGameSession(unittest.TestCase):
             self.assertEqual(restored.day_cycle.day_count, 3)
             self.assertGreater(restored.equipment.total_defense(), 0)
             self.assertTrue(restored.boss_manager.has_defeated("gelatinous_monarch"))
+            self.assertEqual(restored.weather.kind, WeatherKind.STORM)
             self.assertAlmostEqual(restored.player_pos[0], 3.5, places=3)
 
-    def test_05_headless_import_without_graphics_context(self) -> None:
+    def test_05_milestone_c_fluids_lighting_and_transparent_mesh_pipeline(self) -> None:
+        cfg = GameConfig(render_distance=2, difficulty="peaceful")
+        session = GameSession(seed=5150, config=cfg)
+        session.generator.generate_chunk(0, 0, session.chunk_store)
+        session.lighting.initialize_chunk(0, 0)
+
+        # Place a water source above ground and step fluids through session.tick()
+        y_surf = session.generator.get_height(4, 4) + 1
+        self.assertTrue(session.place_fluid(4, y_surf, 4, FluidKind.WATER))
+        session.set_player_position(4.5, y_surf + 0.5, 4.5)
+
+        res = session.tick(0.1, step_chunks=False)
+        self.assertIn((0, 0), res.dirty_fluid_chunks)
+        self.assertIsNotNone(res.fluid_sample)
+        self.assertTrue(res.fluid_sample.in_fluid)
+        self.assertEqual(res.fluid_sample.kind, FluidKind.WATER)
+        self.assertTrue(any(ev.sound_id == "fluid.splash" for ev in res.audio_events))
+
+        # Build transparent fluid mesh via session helper
+        fmesh = session.build_fluid_mesh(0, 0)
+        self.assertGreater(fmesh.visible_face_count, 0)
+        self.assertEqual(fmesh.vertex_stride, 9)
+
+    def test_06_milestone_c_weather_particles_and_audio_music(self) -> None:
+        cfg = GameConfig(render_distance=2, difficulty="peaceful")
+        session = GameSession(seed=303, config=cfg)
+        session.weather.set_weather(WeatherKind.RAIN, duration_s=120.0, instant=True)
+
+        res = session.tick(0.1, step_chunks=False)
+        self.assertIsNotNone(res.weather_snapshot)
+        self.assertEqual(res.weather_snapshot.kind, WeatherKind.RAIN)
+        self.assertLess(res.effective_sky_ambient, 1.0)
+        self.assertGreater(res.particle_count, 0)
+        self.assertTrue(any(ev.sound_id == "music.day" for ev in res.audio_events))
+
+    def test_07_milestone_c_menu_pause_gating_and_profiler_stages(self) -> None:
+        cfg = GameConfig(render_distance=2, difficulty="peaceful")
+        session = GameSession(seed=808, config=cfg, enable_profiler=True)
+
+        # Active tick records profiler frame & stage timings
+        t0 = session.day_cycle.time_of_day
+        res_run = session.tick(0.05, step_chunks=False)
+        self.assertFalse(res_run.paused)
+        self.assertGreater(session.day_cycle.time_of_day, t0)
+        report = session.profiler.report()
+        self.assertEqual(report.frame_count, 1)
+        self.assertIn("lighting", report.stages)
+        self.assertIn("fluids", report.stages)
+        self.assertIn("audio", report.stages)
+
+        # Escape pauses simulation cleanly without advancing world clock
+        session.menu.handle_escape()
+        self.assertEqual(session.menu.screen, MenuScreen.PAUSE)
+        t_paused = session.day_cycle.time_of_day
+        res_pause = session.tick(0.1, step_chunks=False)
+        self.assertTrue(res_pause.paused)
+        self.assertEqual(session.day_cycle.time_of_day, t_paused)
+        self.assertIsNotNone(res_pause.menu_snapshot)
+        self.assertTrue(res_pause.menu_snapshot.simulation_paused)
+        self.assertFalse(res_pause.menu_snapshot.mouse_locked)
+
+    def test_08_headless_import_without_graphics_context(self) -> None:
         self.assertNotIn("ursina", sys.modules)
         self.assertNotIn("panda3d", sys.modules)
 

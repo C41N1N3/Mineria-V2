@@ -2,13 +2,15 @@
 Mineria Unified Headless GameSession Facade
 Governed by MINERIA_MASTER_DEVELOPMENT_PROMPT_LOSSLESS.md (CORE-003)
 
-Pure-Python runtime orchestrator gluing all 11 Milestone B subsystems into one
-clean, deterministic API for Mineria.py (thin Ursina shell) and test.py:
-  - ConfigManager / GameConfig
+Pure-Python runtime orchestrator gluing all Milestone B & Milestone C subsystems
+into one clean, deterministic API for Mineria.py (thin Ursina shell) and test.py:
+  - ConfigManager / GameConfig + MenuController (Pause/Settings/World-Select)
   - ChunkStore + WorldGenerator + ChunkLifecycleManager + ChunkMeshScheduler
-  - DayNightCycle + SpawnDirector + Mob AI + BossEncounterManager
+  - LightEngine (BFS sky/torch) + FluidEngine (water/lava) + build_fluid_chunk_mesh
+  - DayNightCycle + WeatherSystem + ParticlePool + SoundEventBus
+  - SpawnDirector + Mob AI + BossEncounterManager
   - Inventory + EquipmentLoadout + CraftingEngine + MiningSession + LootTables
-  - WorldSaveManager + PlayerState + HudViewModel
+  - WorldSaveManager + PlayerState + HudViewModel + FrameProfiler
 """
 
 from dataclasses import dataclass
@@ -16,10 +18,12 @@ import json
 import math
 from pathlib import Path
 import random
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Set, Tuple, Union
 
+from mineria.audio.events import SoundEvent, SoundEventBus
 from mineria.blocks.registry import BLOCK_TEXTURES
 from mineria.core.config import ConfigManager, GameConfig, _atomic_write_json
+from mineria.core.profiler import FrameProfiler
 from mineria.crafting.engine import CraftResult, CraftingEngine
 from mineria.crafting.recipes import CraftingStation
 from mineria.entities.ai import MOB_SPECS, MobState, step_mob_ai
@@ -35,14 +39,21 @@ from mineria.inventory.inventory import Inventory, create_starter_inventory
 from mineria.loot.tables import LootContext, mob_loot_table_id, roll_loot_table
 from mineria.persistence.player_save import PlayerState, load_player_state, save_player_state
 from mineria.persistence.world_save import WorldMetadata, WorldSaveManager
+from mineria.rendering.fluid_mesher import build_fluid_chunk_mesh
+from mineria.rendering.mesh_builder import PackedChunkMesh
 from mineria.rendering.mesh_scheduler import ChunkMeshScheduler, FrameBudgetStats
+from mineria.rendering.particles import ParticlePool
 from mineria.tools.mining import MiningSession, resolve_mining_drop
 from mineria.ui.hud_viewmodel import HudSnapshot, HudViewModel
+from mineria.ui.menu_controller import MenuController, MenuScreen, MenuSnapshot
 from mineria.world.chunk_storage import ChunkStore
 from mineria.world.coordinates import get_chunk_coord
+from mineria.world.fluids import FluidEngine, FluidKind, FluidPhysicsSample
 from mineria.world.generator import WorldGenerator
 from mineria.world.lifecycle import ChunkLifecycleManager
+from mineria.world.lighting import LightEngine
 from mineria.world.time_cycle import DayNightCycle, TimeSnapshot
+from mineria.world.weather import WeatherSnapshot, WeatherSystem
 
 MeshCallback = Callable[[int, int], None]
 UnloadCallback = Callable[[int, int], None]
@@ -51,6 +62,17 @@ _SUMMON_ITEM_TO_BOSS: Dict[str, str] = {
     "suspicious_lens": "abyssal_watcher",
     "royal_gel_crown": "gelatinous_monarch",
 }
+
+_WOOD_BLOCKS = frozenset({"wood", "planks", "crafting_table"})
+_DIRT_BLOCKS = frozenset({"dirt", "grass", "sand", "leaves"})
+
+
+def _break_sound_for_block(block_name: str) -> str:
+    if block_name in _WOOD_BLOCKS:
+        return "block.break.wood"
+    if block_name in _DIRT_BLOCKS:
+        return "block.break.dirt"
+    return "block.break.stone"
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +86,14 @@ class SessionTickResult:
     despawned_mob_ids: Tuple[int, ...]
     boss_result: Optional[BossStepResult]
     banners: Tuple[str, ...]
+    weather_snapshot: Optional[WeatherSnapshot] = None
+    effective_sky_ambient: float = 1.0
+    fluid_sample: Optional[FluidPhysicsSample] = None
+    dirty_fluid_chunks: Tuple[Tuple[int, int], ...] = ()
+    audio_events: Tuple[SoundEvent, ...] = ()
+    menu_snapshot: Optional[MenuSnapshot] = None
+    particle_count: int = 0
+    paused: bool = False
 
 
 class GameSession:
@@ -84,10 +114,18 @@ class GameSession:
         day_cycle: Optional[DayNightCycle] = None,
         boss_manager: Optional[BossEncounterManager] = None,
         chunk_store: Optional[ChunkStore] = None,
+        light_engine: Optional[LightEngine] = None,
+        fluid_engine: Optional[FluidEngine] = None,
+        weather_system: Optional[WeatherSystem] = None,
+        audio_bus: Optional[SoundEventBus] = None,
+        menu_controller: Optional[MenuController] = None,
+        profiler: Optional[FrameProfiler] = None,
+        particle_pool: Optional[ParticlePool] = None,
         player_pos: Optional[Tuple[float, float, float]] = None,
         player_hp: int = 100,
         player_max_hp: int = 100,
         max_active_mobs: int = 12,
+        enable_profiler: bool = False,
     ) -> None:
         self.world_name: str = world_name
         self.config_manager: Optional[ConfigManager] = config_manager
@@ -97,7 +135,7 @@ class GameSession:
             else (config_manager.config if config_manager is not None else GameConfig())
         )
 
-        # World & chunk streaming
+        # World, lighting, fluids, weather & chunk streaming
         self.chunk_store: ChunkStore = chunk_store if chunk_store is not None else ChunkStore()
         self.generator: WorldGenerator = WorldGenerator(seed=seed)
         self.lifecycle: ChunkLifecycleManager = ChunkLifecycleManager()
@@ -106,8 +144,38 @@ class GameSession:
             render_distance=self.config.render_distance,
             unload_radius=self.config.render_distance + 2,
         )
+        self.lighting: LightEngine = (
+            light_engine if light_engine is not None else LightEngine(self.chunk_store)
+        )
+        self.fluids: FluidEngine = (
+            fluid_engine if fluid_engine is not None else FluidEngine(self.chunk_store)
+        )
         self.day_cycle: DayNightCycle = (
             day_cycle if day_cycle is not None else DayNightCycle(time_of_day=0.25)
+        )
+        self.weather: WeatherSystem = (
+            weather_system if weather_system is not None else WeatherSystem(seed=seed)
+        )
+        self.particles: ParticlePool = (
+            particle_pool if particle_pool is not None else ParticlePool(max_particles=256, seed=seed)
+        )
+
+        # Audio, Menu & Telemetry
+        self.audio: SoundEventBus = (
+            audio_bus if audio_bus is not None else SoundEventBus(seed=seed)
+        )
+        self.audio.sync_from_config(self.config)
+        self.menu: MenuController = (
+            menu_controller
+            if menu_controller is not None
+            else MenuController(
+                config_manager,
+                initial_screen=MenuScreen.IN_GAME,
+                audio_bus=self.audio,
+            )
+        )
+        self.profiler: FrameProfiler = (
+            profiler if profiler is not None else FrameProfiler(enabled=enable_profiler)
         )
 
         # Player state & progression
@@ -150,6 +218,7 @@ class GameSession:
             max_hp=self.player_max_hp,
         )
         self._last_player_chunk: Optional[Tuple[int, int]] = None
+        self._dirty_fluid_chunks: Set[Tuple[int, int]] = set()
         self._sim_time: float = 0.0
 
     @property
@@ -158,6 +227,11 @@ class GameSession:
 
     def is_solid(self, ix: int, iy: int, iz: int) -> bool:
         return self.chunk_store.get_block_id(ix, iy, iz) != 0
+
+    def effective_sky_ambient(self) -> float:
+        """Combines DayNightCycle ambient with WeatherSystem darkening & lightning."""
+        base = self.day_cycle.snapshot().ambient_light
+        return self.weather.effective_sky_ambient(base)
 
     def set_player_position(
         self,
@@ -175,7 +249,7 @@ class GameSession:
             self.player_camera_pitch = float(camera_pitch)
 
     # ------------------------------------------------------------------
-    # Voxel Building & Mining
+    # Voxel Building, Mining & Fluids
     # ------------------------------------------------------------------
     def place_block(self, wx: int, wy: int, wz: int) -> bool:
         """Places the currently selected block from inventory into ChunkStore."""
@@ -189,6 +263,10 @@ class GameSession:
             return False
         self.chunk_store.set_block(wx, wy, wz, consumed)
         self.scheduler.notify_block_modified(wx, wy, wz)
+        self.lighting.on_block_changed(wx, wy, wz, None, consumed)
+        self.fluids.on_solid_block_changed(wx, wy, wz)
+        self._dirty_fluid_chunks.add(get_chunk_coord(wx, wz))
+        self.audio.emit("block.place", position=(wx + 0.5, wy + 0.5, wz + 0.5))
         return True
 
     def mine_block(self, wx: int, wy: int, wz: int, dt: float) -> Optional[str]:
@@ -209,11 +287,43 @@ class GameSession:
 
         self.chunk_store.del_block(wx, wy, wz)
         self.scheduler.notify_block_modified(wx, wy, wz)
+        self.lighting.on_block_changed(wx, wy, wz, block_name, None)
+        self.fluids.on_solid_block_changed(wx, wy, wz)
+        self._dirty_fluid_chunks.add(get_chunk_coord(wx, wz))
+        pos = (wx + 0.5, wy + 0.5, wz + 0.5)
+        self.particles.emit_block_break(pos)
+        self.audio.emit(_break_sound_for_block(block_name), position=pos)
+
         drop = resolve_mining_drop(block_name, tool_id)
         if drop is not None:
             self.inventory.add_item(drop, 1)
             return drop
         return ""
+
+    def place_fluid(
+        self,
+        wx: int,
+        wy: int,
+        wz: int,
+        kind: FluidKind = FluidKind.WATER,
+    ) -> bool:
+        """Places a water or lava source block and marks its chunk for fluid meshing."""
+        placed = self.fluids.place_source(wx, wy, wz, kind=kind)
+        if placed:
+            self._dirty_fluid_chunks.add(get_chunk_coord(wx, wz))
+            self.audio.emit("fluid.splash", position=(wx + 0.5, wy + 0.5, wz + 0.5))
+        return placed
+
+    def build_fluid_mesh(self, cx: int, cz: int) -> PackedChunkMesh:
+        """Builds a transparent PackedChunkMesh for chunk (cx, cz) using live lighting."""
+        return build_fluid_chunk_mesh(
+            cx,
+            cz,
+            self.fluids,
+            self.chunk_store,
+            light_engine=self.lighting,
+            sky_ambient=self.effective_sky_ambient(),
+        )
 
     # ------------------------------------------------------------------
     # Crafting & Combat
@@ -225,7 +335,10 @@ class GameSession:
         station: CraftingStation = CraftingStation.HAND,
         times: int = 1,
     ) -> CraftResult:
-        return self.crafting.craft(self.inventory, recipe_id, station=station, times=times)
+        res = self.crafting.craft(self.inventory, recipe_id, station=station, times=times)
+        if res.success:
+            self.audio.emit("ui.craft")
+        return res
 
     def spawn_mob(self, mob_key: str, x: float, y: float, z: float) -> MobState:
         spec = MOB_SPECS[mob_key]
@@ -262,6 +375,11 @@ class GameSession:
             knockback_strength=weapon.knockback,
             is_crit=is_crit,
         )
+        if dmg > 0:
+            self.audio.emit(
+                "combat.crit" if is_crit else "combat.hit",
+                position=(mob.x, mob.y, mob.z),
+            )
 
         drops: Tuple[Tuple[str, int], ...] = ()
         if died:
@@ -291,18 +409,24 @@ class GameSession:
 
         local_rng = rng if rng is not None else random.Random()
         is_crit = local_rng.random() < weapon.crit_chance
-        return boss.apply_hit(
+        dmg, died = boss.apply_hit(
             weapon.damage,
             is_crit=is_crit,
             difficulty=self.config.difficulty,
         )
+        if dmg > 0:
+            self.audio.emit(
+                "combat.crit" if is_crit else "combat.hit",
+                position=(boss.x, boss.y, boss.z),
+            )
+        return (dmg, died)
 
     def use_selected_summon_item(self) -> Tuple[Optional[BossInstance], str]:
         sel = self.inventory.selected_stack
         if sel is None or sel.item_id not in _SUMMON_ITEM_TO_BOSS:
             return (None, "Selected item is not a boss summoning item.")
         boss_id = _SUMMON_ITEM_TO_BOSS[sel.item_id]
-        return self.boss_manager.summon(
+        boss, msg = self.boss_manager.summon(
             boss_id,
             self.player_pos,
             is_night=self.day_cycle.snapshot().is_night,
@@ -310,6 +434,9 @@ class GameSession:
             consume_item=True,
             difficulty=self.config.difficulty,
         )
+        if boss is not None:
+            self.audio.emit("boss.roar", position=(boss.x, boss.y, boss.z))
+        return (boss, msg)
 
     # ------------------------------------------------------------------
     # Per-Frame Orchestration
@@ -323,119 +450,208 @@ class GameSession:
         step_chunks: bool = True,
         max_gen: int = 2,
         max_mesh: int = 4,
+        light_budget: int = 512,
+        fluid_budget: int = 128,
         rng: Optional[random.Random] = None,
     ) -> SessionTickResult:
         """Advances all simulation subsystems for one frame within configured budgets."""
         dt = max(0.0, min(float(dt), 0.1))
-        self._sim_time += dt
-        self.attack_cooldown.tick(dt)
 
-        time_snap = self.day_cycle.advance(dt)
-        px, py, pz = self.player_pos
-        curr_chunk = get_chunk_coord(px, pz)
-        banners: List[str] = []
-
-        # 1. Chunk streaming window + time-sliced generation/meshing
-        chunk_stats: Optional[FrameBudgetStats] = None
-        if step_chunks:
-            if curr_chunk != self._last_player_chunk:
-                self._last_player_chunk = curr_chunk
-                self.scheduler.update_window(
-                    curr_chunk[0],
-                    curr_chunk[1],
-                    render_distance=self.config.render_distance,
-                    unload_radius=self.config.render_distance + 2,
+        with self.profiler.frame():
+            menu_snap = self.menu.poll_snapshot()
+            if self.menu.simulation_paused:
+                self.audio.advance_time(dt)
+                audio_events = tuple(self.audio.flush())
+                return SessionTickResult(
+                    time_snapshot=self.day_cycle.snapshot(),
+                    hud_snapshot=None,
+                    chunk_stats=None,
+                    spawned_mobs=(),
+                    despawned_mob_ids=(),
+                    boss_result=None,
+                    banners=(),
+                    weather_snapshot=self.weather.snapshot(),
+                    effective_sky_ambient=self.effective_sky_ambient(),
+                    fluid_sample=None,
+                    dirty_fluid_chunks=(),
+                    audio_events=audio_events,
+                    menu_snapshot=menu_snap,
+                    particle_count=len(self.particles),
+                    paused=True,
                 )
 
-            def _default_unload(cx: int, cz: int) -> None:
-                if unload_fn is not None:
-                    unload_fn(cx, cz)
-                self.chunk_store.pop_column(cx, cz)
+            self._sim_time += dt
+            self.attack_cooldown.tick(dt)
 
-            chunk_stats = self.scheduler.step(
-                curr_chunk[0],
-                curr_chunk[1],
-                generate_fn=lambda cx, cz: self.generator.generate_chunk(cx, cz, self.chunk_store),
-                mesh_fn=mesh_fn if mesh_fn is not None else (lambda cx, cz: None),
-                unload_fn=_default_unload,
-                budget_ms=self.config.mesh_budget_ms,
-                max_gen=max_gen,
-                max_mesh=max_mesh,
+            time_snap = self.day_cycle.advance(dt)
+            px, py, pz = self.player_pos
+            curr_chunk = get_chunk_coord(px, pz)
+            banners: List[str] = []
+
+            # 1. Time-sliced BFS Voxel Lighting (propagates before meshing to avoid redundant rebuilds)
+            with self.profiler.stage("lighting"):
+                _, lit_touched = self.lighting.step(max_nodes=light_budget)
+                for coord in lit_touched:
+                    if self.lifecycle.get_record(coord) is not None:
+                        self.lifecycle.mark_mesh_dirty(coord)
+                        self.scheduler.enqueue_mesh(coord)
+
+            # 2. Chunk streaming window + time-sliced generation/meshing
+            chunk_stats: Optional[FrameBudgetStats] = None
+            with self.profiler.stage("chunks"):
+                if step_chunks:
+                    if curr_chunk != self._last_player_chunk:
+                        self._last_player_chunk = curr_chunk
+                        self.scheduler.update_window(
+                            curr_chunk[0],
+                            curr_chunk[1],
+                            render_distance=self.config.render_distance,
+                            unload_radius=self.config.render_distance + 2,
+                        )
+
+                    def _gen_with_light(cx: int, cz: int) -> None:
+                        self.generator.generate_chunk(cx, cz, self.chunk_store)
+                        self.lighting.initialize_chunk(cx, cz)
+
+                    def _default_unload(cx: int, cz: int) -> None:
+                        if unload_fn is not None:
+                            unload_fn(cx, cz)
+                        self.chunk_store.pop_column(cx, cz)
+                        self.lighting.pop_column(cx, cz)
+                        self.fluids.pop_column(cx, cz)
+                        self._dirty_fluid_chunks.discard((cx, cz))
+
+                    chunk_stats = self.scheduler.step(
+                        curr_chunk[0],
+                        curr_chunk[1],
+                        generate_fn=_gen_with_light,
+                        mesh_fn=mesh_fn if mesh_fn is not None else (lambda cx, cz: None),
+                        unload_fn=_default_unload,
+                        budget_ms=self.config.mesh_budget_ms,
+                        max_gen=max_gen,
+                        max_mesh=max_mesh,
+                    )
+
+            # 3. Time-sliced Fluid Simulation & Player Physics Sampling
+            with self.profiler.stage("fluids"):
+                _, fluid_touched = self.fluids.step(dt, max_updates=fluid_budget)
+                if fluid_touched:
+                    self._dirty_fluid_chunks.update(fluid_touched)
+                fluid_sample = self.fluids.sample_physics(px, py, pz)
+                dirty_fluid_out = tuple(sorted(self._dirty_fluid_chunks))
+                self._dirty_fluid_chunks.clear()
+
+            # 4. Weather & Ambient Particles
+            biome_spec = self.generator.get_biome(int(math.floor(px)), int(math.floor(pz)))
+            with self.profiler.stage("weather_particles"):
+                weather_snap = self.weather.step(dt)
+                sky_ambient = self.weather.effective_sky_ambient(time_snap.ambient_light)
+                self.particles.emit_weather_ambient(
+                    self.player_pos,
+                    self.weather,
+                    biome_id=biome_spec.biome_id,
+                    is_night=time_snap.is_night,
+                    dt_s=dt,
+                )
+                particle_count = self.particles.step(dt, chunk_store=self.chunk_store)
+
+            # 5. Spawning, Mob AI & Active Boss
+            spawned: List[MobState] = []
+            with self.profiler.stage("entities"):
+                req = self.spawn_director.tick(
+                    dt,
+                    self.player_pos,
+                    list(self.mobs.values()),
+                    is_night=time_snap.is_night,
+                    height_fn=self.generator.get_height,
+                    biome_fn=lambda x, z: self.generator.get_biome(x, z).biome_id,
+                    difficulty=self.config.difficulty,
+                )
+                if req is not None:
+                    spawned.append(self.spawn_mob(req.mob_key, req.x, req.y, req.z))
+
+                for mob in list(self.mobs.values()):
+                    step_mob_ai(
+                        mob,
+                        px,
+                        py,
+                        pz,
+                        dt,
+                        is_night=time_snap.is_night,
+                        solid_fn=self.is_solid,
+                        rng=rng,
+                    )
+
+                despawned_ids = self.spawn_director.collect_despawns(
+                    self.player_pos,
+                    self.mobs.values(),
+                    is_night=time_snap.is_night,
+                )
+                for eid in despawned_ids:
+                    self.mobs.pop(eid, None)
+
+                boss_res = self.boss_manager.step(
+                    self.player_pos,
+                    dt,
+                    is_night=time_snap.is_night,
+                    solid_fn=self.is_solid,
+                    rng=rng,
+                )
+                if boss_res is not None:
+                    if boss_res.banner_event:
+                        banners.append(boss_res.banner_event)
+                    for mkey, mx, my, mz in boss_res.minion_spawns:
+                        spawned.append(self.spawn_mob(mkey, mx, my, mz))
+                    if boss_res.defeated:
+                        for item_id, qty in boss_res.loot_drops:
+                            self.inventory.add_item(item_id, qty)
+
+            # 6. Spatial Audio Bus & Music Selection
+            with self.profiler.stage("audio"):
+                self.audio.advance_time(dt)
+                yaw_rad = math.radians(self.player_rotation_y)
+                fwd = (math.sin(yaw_rad), 0.0, math.cos(yaw_rad))
+                self.audio.set_listener(
+                    self.player_pos,
+                    forward=fwd,
+                    submerged=(fluid_sample.in_fluid and fluid_sample.kind == FluidKind.WATER),
+                )
+                self.audio.select_music_track(
+                    is_night=time_snap.is_night,
+                    boss_active=self.boss_manager.active_boss is not None,
+                )
+                audio_events = tuple(self.audio.flush())
+
+            # 7. Dirty-flagged HUD sync
+            with self.profiler.stage("hud"):
+                self.hud.update_vitals(self.player_hp, self.player_max_hp)
+                self.hud.update_position(px, py, pz, biome_spec.display_name)
+                self.hud.update_time_label(time_snap.hud_label)
+                hud_snap = self.hud.sync()
+
+            return SessionTickResult(
+                time_snapshot=time_snap,
+                hud_snapshot=hud_snap,
+                chunk_stats=chunk_stats,
+                spawned_mobs=tuple(spawned),
+                despawned_mob_ids=tuple(despawned_ids),
+                boss_result=boss_res,
+                banners=tuple(banners),
+                weather_snapshot=weather_snap,
+                effective_sky_ambient=sky_ambient,
+                fluid_sample=fluid_sample,
+                dirty_fluid_chunks=dirty_fluid_out,
+                audio_events=audio_events,
+                menu_snapshot=menu_snap,
+                particle_count=particle_count,
+                paused=False,
             )
-
-        # 2. Spawning & Mob AI
-        spawned: List[MobState] = []
-        req = self.spawn_director.tick(
-            dt,
-            self.player_pos,
-            list(self.mobs.values()),
-            is_night=time_snap.is_night,
-            height_fn=self.generator.get_height,
-            biome_fn=lambda x, z: self.generator.get_biome(x, z).biome_id,
-            difficulty=self.config.difficulty,
-        )
-        if req is not None:
-            spawned.append(self.spawn_mob(req.mob_key, req.x, req.y, req.z))
-
-        for mob in list(self.mobs.values()):
-            step_mob_ai(
-                mob,
-                px,
-                py,
-                pz,
-                dt,
-                is_night=time_snap.is_night,
-                solid_fn=self.is_solid,
-                rng=rng,
-            )
-
-        despawned_ids = self.spawn_director.collect_despawns(
-            self.player_pos,
-            self.mobs.values(),
-            is_night=time_snap.is_night,
-        )
-        for eid in despawned_ids:
-            self.mobs.pop(eid, None)
-
-        # 3. Active boss tick, minion spawns, and defeat loot collection
-        boss_res = self.boss_manager.step(
-            self.player_pos,
-            dt,
-            is_night=time_snap.is_night,
-            solid_fn=self.is_solid,
-            rng=rng,
-        )
-        if boss_res is not None:
-            if boss_res.banner_event:
-                banners.append(boss_res.banner_event)
-            for mkey, mx, my, mz in boss_res.minion_spawns:
-                spawned.append(self.spawn_mob(mkey, mx, my, mz))
-            if boss_res.defeated:
-                for item_id, qty in boss_res.loot_drops:
-                    self.inventory.add_item(item_id, qty)
-
-        # 4. Dirty-flagged HUD sync
-        biome_name = self.generator.get_biome(int(math.floor(px)), int(math.floor(pz))).display_name
-        self.hud.update_vitals(self.player_hp, self.player_max_hp)
-        self.hud.update_position(px, py, pz, biome_name)
-        self.hud.update_time_label(time_snap.hud_label)
-        hud_snap = self.hud.sync()
-
-        return SessionTickResult(
-            time_snapshot=time_snap,
-            hud_snapshot=hud_snap,
-            chunk_stats=chunk_stats,
-            spawned_mobs=tuple(spawned),
-            despawned_mob_ids=tuple(despawned_ids),
-            boss_result=boss_res,
-            banners=tuple(banners),
-        )
 
     # ------------------------------------------------------------------
     # Save / Load Persistence (SAVE-001, SAVE-002)
     # ------------------------------------------------------------------
     def save(self, world_dir: Union[str, Path], *, save_all_chunks: bool = False) -> int:
-        """Persists world metadata, dirty chunks, player state, equipment, and boss flags."""
+        """Persists world metadata, dirty chunks, player state, equipment, boss flags, and weather."""
         wdir = Path(world_dir)
         wsm = WorldSaveManager(wdir)
 
@@ -467,6 +683,7 @@ class GameSession:
                 "day_cycle": self.day_cycle.to_dict(),
                 "equipment": self.equipment.to_dict(),
                 "boss_progression": self.boss_manager.to_dict(),
+                "weather": self.weather.to_dict(),
             },
         )
         return saved_chunks
@@ -507,6 +724,11 @@ class GameSession:
             if "boss_progression" in extra
             else BossEncounterManager()
         )
+        weather_sys = (
+            WeatherSystem.from_dict(extra["weather"])
+            if "weather" in extra
+            else WeatherSystem(seed=meta.seed)
+        )
 
         session = cls(
             world_name=meta.world_name,
@@ -517,6 +739,7 @@ class GameSession:
             equipment=equipment,
             day_cycle=day_cycle,
             boss_manager=boss_mgr,
+            weather_system=weather_sys,
             chunk_store=store,
             player_pos=pstate.position,
             player_hp=pstate.hp,
@@ -526,4 +749,5 @@ class GameSession:
         session.player_camera_pitch = pstate.camera_pitch
         for coord in store.columns.keys():
             session.lifecycle.mark_generated(coord, mark_mesh_dirty=True)
+            session.lighting.initialize_chunk(coord[0], coord[1])
         return session
