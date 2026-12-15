@@ -212,9 +212,16 @@ class Chunk:
     def build_mesh(self):
         """
         Synthesizes chunk mesh via greedy 2D-mask bytearray mesher (MESH-017).
-        Emits packed p3f,c4f,t3f buffers tiled via Texture2DArray + GLSL shader.
+        Emits packed p3f,c4f,t3f buffers tiled via Texture2DArray + GLSL shader,
+        modulated by LightEngine sky/torch illumination.
         """
-        packed = build_chunk_mesh_greedy(self.cx, self.cz, chunk_store)
+        packed = build_chunk_mesh_greedy(
+            self.cx,
+            self.cz,
+            chunk_store,
+            light_engine=light_engine,
+            sky_ambient=game_session.effective_sky_ambient(),
+        )
         if not packed.is_empty:
             new_mesh = Mesh(
                 vertices=packed.vertex_view,
@@ -438,6 +445,9 @@ def _unload_chunk_cb(cx, cz):
     c = chunks.pop(coord, None)
     if c is not None:
         destroy(c.entity)
+    fc = fluid_chunks.pop(coord, None)
+    if fc is not None:
+        destroy(fc)
     if hasattr(chunk_store, 'pop_column'):
         chunk_store.pop_column(cx, cz)
     generated_chunks.discard(coord)
@@ -1350,6 +1360,78 @@ def find_melee_target(origin, forward, max_dist, mobs):
 _last_coord_text = ""
 perf_hud = None
 pause_overlay = None
+particle_entity = None
+
+SOUND_ASSET_MAP = {}
+_active_music_audio = None
+
+
+def _play_ursina_audio(ev):
+    """Ursina/Panda3D audio sink for SoundEventBus; safely no-ops if clip asset is absent."""
+    global _active_music_audio
+    clip_path = SOUND_ASSET_MAP.get(ev.sound_id)
+    if not clip_path or not (PROJECT_DIR / clip_path).exists():
+        return
+    is_music = ev.category.value == "music"
+    if is_music and _active_music_audio is not None:
+        _active_music_audio.stop()
+    snd = Audio(
+        clip_path,
+        volume=ev.gain,
+        pitch=ev.pitch,
+        loop=is_music,
+        autoplay=True,
+    )
+    if hasattr(snd, "balance"):
+        snd.balance = ev.pan
+    if is_music:
+        _active_music_audio = snd
+
+
+def render_particles():
+    """Upload active ParticlePool entries as a single batched camera-facing billboard mesh."""
+    global particle_entity
+    buf = particle_pool.pack_billboard_buffer()
+    if not buf:
+        if particle_entity is not None:
+            particle_entity.enabled = False
+        return
+
+    count = len(buf) // 8
+    right = camera.right if camera is not None else Vec3(1, 0, 0)
+    up = camera.up if camera is not None else Vec3(0, 1, 0)
+    rx, ry, rz = right.x, right.y, right.z
+    ux, uy, uz = up.x, up.y, up.z
+
+    verts = []
+    cols = []
+    tris = []
+    for i in range(count):
+        base = i * 8
+        px, py, pz, size, r, g, b, a = (
+            buf[base], buf[base + 1], buf[base + 2], buf[base + 3],
+            buf[base + 4], buf[base + 5], buf[base + 6], buf[base + 7],
+        )
+        hs = size * 0.5
+        hx, hy, hz = rx * hs, ry * hs, rz * hs
+        vx, vy, vz = ux * hs, uy * hs, uz * hs
+        v0 = (px - hx - vx, py - hy - vy, pz - hz - vz)
+        v1 = (px + hx - vx, py + hy - vy, pz + hz - vz)
+        v2 = (px + hx + vx, py + hy + vy, pz + hz + vz)
+        v3 = (px - hx + vx, py - hy + vy, pz - hz + vz)
+        vi = i * 4
+        verts.extend((v0, v1, v2, v3))
+        c = color.rgba(r, g, b, a)
+        cols.extend((c, c, c, c))
+        tris.extend((vi, vi + 1, vi + 2, vi, vi + 2, vi + 3))
+
+    pmesh = Mesh(vertices=verts, triangles=tris, colors=cols, mode='triangle', static=False)
+    if particle_entity is None:
+        particle_entity = Entity(model=pmesh, double_sided=True)
+        particle_entity.set_transparency(True)
+    else:
+        particle_entity.model = pmesh
+        particle_entity.enabled = True
 
 def update():
     global last_cx, last_cz, player_iframe_timer, _last_coord_text
@@ -1433,6 +1515,7 @@ def update():
                     dt_s=dt,
                 )
             particle_pool.step(dt, chunk_store=chunk_store)
+            render_particles()
 
         with frame_profiler.stage("entities"):
             update_day_night()
@@ -1764,6 +1847,7 @@ def bootstrap() -> None:
     chunk_tiling_shader = create_voxel_tiling_shader()
 
     logger.info("Initializing dynamic Minecraft world + Terraria entities...")
+    audio_bus.subscribe(_play_ursina_audio)
     _init_hud_and_atmosphere()
     _init_initial_world()
     _bootstrapped = True

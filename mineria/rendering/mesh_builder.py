@@ -892,11 +892,20 @@ def _greedy_merge_2d(mask: bytearray, width: int, height: int) -> List[Tuple[int
     return rects
 
 
-def build_chunk_mesh_greedy(cx: int, cz: int, chunk_store: ChunkStore) -> PackedChunkMesh:
+def build_chunk_mesh_greedy(
+    cx: int,
+    cz: int,
+    chunk_store: ChunkStore,
+    *,
+    light_engine: Optional[Any] = None,
+    sky_ambient: float = 1.0,
+) -> PackedChunkMesh:
     """
     2D-mask greedy chunk mesher backed by compact 16x64x16 bytearray ChunkColumns.
     Emits merged quads into an interleaved p3f,c4f,t3f buffer for Texture2DArray tiling.
+    Optionally modulates directional face vertex colors via ``light_engine``.
     """
+    sample_light = light_engine.sample_face_brightness if light_engine is not None else None
     col = chunk_store.get_column(cx, cz)
     if col is None or (col.non_empty_count == 0 and not col.overflow):
         return PackedChunkMesh(
@@ -977,11 +986,16 @@ def build_chunk_mesh_greedy(cx: int, cz: int, chunk_store: ChunkStore) -> Packed
                 z1 = z0 + h
                 wf = float(w)
                 hf = float(h)
+                if sample_light is not None:
+                    br = sample_light(wx_base + u + (w >> 1), wy, wz_base + v + (h >> 1), (0, 1, 0), sky_ambient=sky_ambient)
+                    cr, cg, cb = _CT_R * br, _CT_G * br, _CT_B * br
+                else:
+                    cr, cg, cb = _CT_R, _CT_G, _CT_B
                 v_extend((
-                    x0, y1, z0, _CT_R, _CT_G, _CT_B, _CT_A, 0.0, 0.0, layer,
-                    x1, y1, z0, _CT_R, _CT_G, _CT_B, _CT_A, wf,  0.0, layer,
-                    x1, y1, z1, _CT_R, _CT_G, _CT_B, _CT_A, wf,  hf,  layer,
-                    x0, y1, z1, _CT_R, _CT_G, _CT_B, _CT_A, 0.0, hf,  layer,
+                    x0, y1, z0, cr, cg, cb, _CT_A, 0.0, 0.0, layer,
+                    x1, y1, z0, cr, cg, cb, _CT_A, wf,  0.0, layer,
+                    x1, y1, z1, cr, cg, cb, _CT_A, wf,  hf,  layer,
+                    x0, y1, z1, cr, cg, cb, _CT_A, 0.0, hf,  layer,
                 ))
                 visible_faces += 1
 
@@ -994,11 +1008,16 @@ def build_chunk_mesh_greedy(cx: int, cz: int, chunk_store: ChunkStore) -> Packed
                 z1 = z0 + h
                 wf = float(w)
                 hf = float(h)
+                if sample_light is not None:
+                    br = sample_light(wx_base + u + (w >> 1), wy, wz_base + v + (h >> 1), (0, -1, 0), sky_ambient=sky_ambient)
+                    cr, cg, cb = _CB_R * br, _CB_G * br, _CB_B * br
+                else:
+                    cr, cg, cb = _CB_R, _CB_G, _CB_B
                 v_extend((
-                    x0, y0, z1, _CB_R, _CB_G, _CB_B, _CB_A, 0.0, 0.0, layer,
-                    x1, y0, z1, _CB_R, _CB_G, _CB_B, _CB_A, wf,  0.0, layer,
-                    x1, y0, z0, _CB_R, _CB_G, _CB_B, _CB_A, wf,  hf,  layer,
-                    x0, y0, z0, _CB_R, _CB_G, _CB_B, _CB_A, 0.0, hf,  layer,
+                    x0, y0, z1, cr, cg, cb, _CB_A, 0.0, 0.0, layer,
+                    x1, y0, z1, cr, cg, cb, _CB_A, wf,  0.0, layer,
+                    x1, y0, z0, cr, cg, cb, _CB_A, wf,  hf,  layer,
+                    x0, y0, z0, cr, cg, cb, _CB_A, 0.0, hf,  layer,
                 ))
                 visible_faces += 1
 
@@ -1036,11 +1055,16 @@ def build_chunk_mesh_greedy(cx: int, cz: int, chunk_store: ChunkStore) -> Packed
                 y1 = y0 + h
                 wf = float(w)
                 hf = float(h)
+                if sample_light is not None:
+                    br = sample_light(wx_base + lx, min_y_idx + v + (h >> 1) + CHUNK_MIN_Y, wz_base + u + (w >> 1), (-1, 0, 0), sky_ambient=sky_ambient)
+                    cr, cg, cb = _CX_R * br, _CX_G * br, _CX_B * br
+                else:
+                    cr, cg, cb = _CX_R, _CX_G, _CX_B
                 v_extend((
-                    x0, y0, z1, _CX_R, _CX_G, _CX_B, _CX_A, 0.0, 0.0, layer,
-                    x0, y0, z0, _CX_R, _CX_G, _CX_B, _CX_A, wf,  0.0, layer,
-                    x0, y1, z0, _CX_R, _CX_G, _CX_B, _CX_A, wf,  hf,  layer,
-                    x0, y1, z1, _CX_R, _CX_G, _CX_B, _CX_A, 0.0, hf,  layer,
+                    x0, y0, z1, cr, cg, cb, _CX_A, 0.0, 0.0, layer,
+                    x0, y0, z0, cr, cg, cb, _CX_A, wf,  0.0, layer,
+                    x0, y1, z0, cr, cg, cb, _CX_A, wf,  hf,  layer,
+                    x0, y1, z1, cr, cg, cb, _CX_A, 0.0, hf,  layer,
                 ))
                 visible_faces += 1
 
@@ -1053,11 +1077,16 @@ def build_chunk_mesh_greedy(cx: int, cz: int, chunk_store: ChunkStore) -> Packed
                 y1 = y0 + h
                 wf = float(w)
                 hf = float(h)
+                if sample_light is not None:
+                    br = sample_light(wx_base + lx, min_y_idx + v + (h >> 1) + CHUNK_MIN_Y, wz_base + u + (w >> 1), (1, 0, 0), sky_ambient=sky_ambient)
+                    cr, cg, cb = _CX_R * br, _CX_G * br, _CX_B * br
+                else:
+                    cr, cg, cb = _CX_R, _CX_G, _CX_B
                 v_extend((
-                    x1, y0, z0, _CX_R, _CX_G, _CX_B, _CX_A, 0.0, 0.0, layer,
-                    x1, y0, z1, _CX_R, _CX_G, _CX_B, _CX_A, wf,  0.0, layer,
-                    x1, y1, z1, _CX_R, _CX_G, _CX_B, _CX_A, wf,  hf,  layer,
-                    x1, y1, z0, _CX_R, _CX_G, _CX_B, _CX_A, 0.0, hf,  layer,
+                    x1, y0, z0, cr, cg, cb, _CX_A, 0.0, 0.0, layer,
+                    x1, y0, z1, cr, cg, cb, _CX_A, wf,  0.0, layer,
+                    x1, y1, z1, cr, cg, cb, _CX_A, wf,  hf,  layer,
+                    x1, y1, z0, cr, cg, cb, _CX_A, 0.0, hf,  layer,
                 ))
                 visible_faces += 1
 
@@ -1094,11 +1123,16 @@ def build_chunk_mesh_greedy(cx: int, cz: int, chunk_store: ChunkStore) -> Packed
                 y1 = y0 + h
                 wf = float(w)
                 hf = float(h)
+                if sample_light is not None:
+                    br = sample_light(wx_base + u + (w >> 1), min_y_idx + v + (h >> 1) + CHUNK_MIN_Y, wz_base + lz, (0, 0, 1), sky_ambient=sky_ambient)
+                    cr, cg, cb = _CZ_R * br, _CZ_G * br, _CZ_B * br
+                else:
+                    cr, cg, cb = _CZ_R, _CZ_G, _CZ_B
                 v_extend((
-                    x1, y0, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 0.0, 0.0, layer,
-                    x0, y0, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, wf,  0.0, layer,
-                    x0, y1, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, wf,  hf,  layer,
-                    x1, y1, z1, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 0.0, hf,  layer,
+                    x1, y0, z1, cr, cg, cb, _CZ_A, 0.0, 0.0, layer,
+                    x0, y0, z1, cr, cg, cb, _CZ_A, wf,  0.0, layer,
+                    x0, y1, z1, cr, cg, cb, _CZ_A, wf,  hf,  layer,
+                    x1, y1, z1, cr, cg, cb, _CZ_A, 0.0, hf,  layer,
                 ))
                 visible_faces += 1
 
@@ -1111,11 +1145,16 @@ def build_chunk_mesh_greedy(cx: int, cz: int, chunk_store: ChunkStore) -> Packed
                 y1 = y0 + h
                 wf = float(w)
                 hf = float(h)
+                if sample_light is not None:
+                    br = sample_light(wx_base + u + (w >> 1), min_y_idx + v + (h >> 1) + CHUNK_MIN_Y, wz_base + lz, (0, 0, -1), sky_ambient=sky_ambient)
+                    cr, cg, cb = _CZ_R * br, _CZ_G * br, _CZ_B * br
+                else:
+                    cr, cg, cb = _CZ_R, _CZ_G, _CZ_B
                 v_extend((
-                    x0, y0, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 0.0, 0.0, layer,
-                    x1, y0, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, wf,  0.0, layer,
-                    x1, y1, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, wf,  hf,  layer,
-                    x0, y1, z0, _CZ_R, _CZ_G, _CZ_B, _CZ_A, 0.0, hf,  layer,
+                    x0, y0, z0, cr, cg, cb, _CZ_A, 0.0, 0.0, layer,
+                    x1, y0, z0, cr, cg, cb, _CZ_A, wf,  0.0, layer,
+                    x1, y1, z0, cr, cg, cb, _CZ_A, wf,  hf,  layer,
+                    x0, y1, z0, cr, cg, cb, _CZ_A, 0.0, hf,  layer,
                 ))
                 visible_faces += 1
 
