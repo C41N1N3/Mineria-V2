@@ -41,6 +41,7 @@ from mineria.persistence import (
 )
 from mineria.crafting import CraftingEngine, CraftingStation
 from mineria.tools import MiningSession, resolve_mining_drop
+from mineria.loot import LootContext, mob_loot_table_id, roll_loot_table
 
 logger = get_logger("engine")
 
@@ -492,8 +493,9 @@ class FloatingCombatText(Text):
         destroy(self, delay=0.65)
 
 class TerrariaDrop(Entity):
-    def __init__(self, item_name, position):
+    def __init__(self, item_name, position, count=1):
         self.item_name = item_name
+        self.count = max(1, int(count))
         drop_color = color.cyan
         item_scale = 0.35
         
@@ -538,11 +540,15 @@ class TerrariaDrop(Entity):
         self.y = self.base_y + math.sin(self.age * 4.0) * 0.1
 
         if player is not None and distance(self.position, player.position) < 1.6:
-            overflow = player_inventory.add_item(self.item_name, 1)
-            if overflow == 0:
-                FloatingCombatText(f"+1 {self.item_name}", player.position + Vec3(0, 1.8, 0), color.lime, scale=1.3)
+            overflow = player_inventory.add_item(self.item_name, self.count)
+            picked = self.count - overflow
+            if picked > 0:
+                FloatingCombatText(f"+{picked} {self.item_name}", player.position + Vec3(0, 1.8, 0), color.lime, scale=1.3)
                 update_held_item()
+            if overflow == 0:
                 self._despawn()
+            else:
+                self.count = overflow
 
 active_drops = []
 
@@ -645,7 +651,15 @@ class TerrariaMob(Entity):
             p.animate_scale(0, duration=0.35)
             destroy(p, delay=0.4)
             
-        TerrariaDrop(self.drop_item, self.world_position)
+        table_id = mob_loot_table_id(self.net_id)
+        if table_id is not None:
+            is_night = time_of_day < 0.22 or time_of_day > 0.78
+            ctx = LootContext(is_night=is_night, y_level=int(math.floor(self.y)))
+            for idx, drop in enumerate(roll_loot_table(table_id, context=ctx)):
+                offset = Vec3((idx - 0.5) * 0.35, 0.0, 0.0) if idx > 0 else Vec3.zero
+                TerrariaDrop(drop.item_id, self.world_position + offset, count=drop.count)
+        else:
+            TerrariaDrop(self.drop_item, self.world_position)
         
         if self in active_mobs:
             active_mobs.remove(self)
