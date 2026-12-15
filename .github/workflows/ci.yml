@@ -44,4 +44,25 @@ jobs:
           python -m pip install -r requirements.txt
       - name: Run full headless QA suite
         run: |
-          xvfb-run -a env HEADLESS=1 python -B test.py --smoke --unit --worldgen --render --collision --integration --benchmark --release-gate
+          xvfb-run -a env HEADLESS=1 python -B test.py --smoke --unit --worldgen --render --collision --integration --persistence --benchmark --release-gate
+      - name: Run BENCH-001 unified benchmark & CI regression gate
+        run: |
+          mkdir -p artifacts/benchmarks
+          if [ -f artifacts/benchmarks/baseline.json ]; then
+            python -B -m mineria.core.benchmark \
+              --frames 40 --chunks 9 --iterations 8 \
+              --baseline artifacts/benchmarks/baseline.json \
+              --max-regression 1.25 \
+              --json artifacts/benchmarks/ci_latest.json
+          else
+            python -B -m mineria.core.benchmark \
+              --frames 40 --chunks 9 --iterations 8 \
+              --json artifacts/benchmarks/ci_latest.json
+          fi
+      - name: Upload BENCH-001 telemetry artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-001-telemetry
+          path: artifacts/benchmarks/ci_latest.json
+          if-no-files-found: ignore
