@@ -171,5 +171,61 @@ class TestMenuController(unittest.TestCase):
         self.assertNotIn("panda3d", sys.modules)
 
 
+    def test_08_apply_settings_and_back_returns_to_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cm = ConfigManager(Path(tmp) / "config.json")
+            cm.load()
+            mc = MenuController(cm, initial_screen=MenuScreen.TITLE)
+            mc.open_settings()
+            mc.set_setting("fov", 95.0)
+            changed = mc.apply_settings_and_back()
+            self.assertIn("fov", changed)
+            self.assertEqual(mc.screen, MenuScreen.TITLE)
+            self.assertEqual(cm.config.fov, 95.0)
+
+            # Same from PAUSE returns to PAUSE
+            mc_game = MenuController(cm, initial_screen=MenuScreen.IN_GAME)
+            mc_game.handle_escape()
+            mc_game.open_settings()
+            mc_game.set_setting("difficulty", "peaceful")
+            mc_game.apply_settings_and_back()
+            self.assertEqual(mc_game.screen, MenuScreen.PAUSE)
+            self.assertEqual(cm.config.difficulty, "peaceful")
+
+    def test_09_play_default_or_new_creates_then_continues_saved_world(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saves_root = Path(tmp) / "saves"
+            mc = MenuController(initial_screen=MenuScreen.TITLE)
+            self.assertFalse(mc.world_active)
+
+            # Empty saves folder -> emits create_world
+            act1 = mc.play_default_or_new(saves_root, fallback_seed=4242)
+            self.assertEqual(act1.kind, "create_world")
+            self.assertEqual(act1.payload["seed"], 4242)
+            self.assertTrue(mc.world_active)
+            self.assertEqual(mc.screen, MenuScreen.IN_GAME)
+
+            # Persist a world, return to title, and click Play again -> emits launch_world
+            wdir = saves_root / "Default_World"
+            WorldSaveManager(wdir).save_metadata(WorldMetadata(world_name="Default World", seed=4242, updated_at=5000.0))
+            sqt = mc.save_and_quit_to_title()
+            self.assertTrue(sqt.payload["save"])
+            self.assertFalse(mc.world_active)
+
+            act2 = mc.play_default_or_new(saves_root, fallback_seed=9999)
+            self.assertEqual(act2.kind, "launch_world")
+            self.assertEqual(act2.payload["seed"], 4242)
+            self.assertTrue(mc.world_active)
+
+    def test_10_quit_app_save_flag_respects_world_active(self):
+        mc = MenuController(initial_screen=MenuScreen.TITLE)
+        q_title = mc.quit_app()
+        self.assertFalse(q_title.payload["save"])
+
+        mc_game = MenuController(initial_screen=MenuScreen.IN_GAME)
+        mc_game.handle_escape()
+        q_pause = mc_game.quit_app()
+        self.assertTrue(q_pause.payload["save"])
+
 if __name__ == "__main__":
     unittest.main()

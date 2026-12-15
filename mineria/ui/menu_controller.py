@@ -118,6 +118,7 @@ class MenuController:
         self._settings_dirty: bool = False
         self._status_message: str = ""
         self._actions: List[MenuAction] = []
+        self._world_active: bool = (initial_screen not in (MenuScreen.TITLE, MenuScreen.WORLD_SELECT, MenuScreen.WORLD_CREATE))
         self._revision: int = 1
         self._dirty: bool = True
 
@@ -132,6 +133,11 @@ class MenuController:
     @property
     def mouse_locked(self) -> bool:
         return self.screen == MenuScreen.IN_GAME
+
+    @property
+    def world_active(self) -> bool:
+        """True when a playable world instance is currently loaded."""
+        return self._world_active
 
     def _mark_dirty(self) -> None:
         self._revision += 1
@@ -277,6 +283,7 @@ class MenuController:
             },
         )
         self._actions.append(action)
+        self._world_active = True
         self._status_message = f"Loading {entry.world_name}..."
         self._reset_to(MenuScreen.IN_GAME)
         return action
@@ -310,8 +317,34 @@ class MenuController:
             },
         )
         self._actions.append(action)
+        self._world_active = True
         self._status_message = f"Creating {cleaned_name}..."
         self._reset_to(MenuScreen.IN_GAME)
+        return action
+
+    def play_default_or_new(
+        self,
+        saves_root: Path,
+        *,
+        default_name: str = "Default World",
+        fallback_seed: int = 1337,
+        difficulty: Optional[str] = None,
+    ) -> MenuAction:
+        """Single-click Title 'Play / Continue': loads newest saved world or creates a new one."""
+        worlds = self.refresh_worlds(saves_root)
+        if worlds:
+            self._selected_world_index = 0
+            action = self.launch_selected_world()
+            assert action is not None
+            return action
+        diff = difficulty or self._live_config().difficulty
+        action = self.create_world(
+            default_name,
+            seed=fallback_seed,
+            difficulty=diff,
+            saves_root=saves_root,
+        )
+        assert action is not None
         return action
 
     def delete_selected_world(self, saves_root: Path) -> bool:
@@ -377,6 +410,12 @@ class MenuController:
         self._mark_dirty()
         return changed
 
+    def apply_settings_and_back(self) -> List[str]:
+        """Commits settings and pops back to the parent screen (TITLE or PAUSE)."""
+        changed = self.apply_settings()
+        self._pop()
+        return changed
+
     def discard_settings(self) -> None:
         live = self._live_config().to_dict()
         self._settings_draft = {k: live[k] for k in _EDITABLE_CONFIG_KEYS if k in live}
@@ -411,7 +450,8 @@ class MenuController:
 
     def save_and_quit_to_title(self) -> MenuAction:
         self._play_click()
-        action = MenuAction("save_and_quit_to_title", {})
+        action = MenuAction("save_and_quit_to_title", {"save": self._world_active})
+        self._world_active = False
         self._actions.append(action)
         self._status_message = ""
         self._reset_to(MenuScreen.TITLE)
@@ -419,7 +459,7 @@ class MenuController:
 
     def quit_app(self) -> MenuAction:
         self._play_click()
-        action = MenuAction("quit_app", {})
+        action = MenuAction("quit_app", {"save": self._world_active})
         self._actions.append(action)
         self._mark_dirty()
         return action

@@ -533,6 +533,8 @@ class TerrariaDrop(Entity):
         destroy(self)
 
     def update(self):
+        if menu_controller.simulation_paused:
+            return
         dt = min(time.dt, 0.05)
         self.age += dt
         if self.age >= self.max_lifetime:
@@ -847,7 +849,7 @@ class DemonEye(TerrariaMob):
         self.hover_angle = random.uniform(0, math.pi * 2)
         
     def update(self):
-        if self.is_dead or player is None:
+        if self.is_dead or player is None or menu_controller.simulation_paused:
             return
             
         dt = min(time.dt, 0.05)
@@ -1059,6 +1061,11 @@ spawn_cooldown = 2.0
 
 def update_mob_spawner():
     global spawn_cooldown
+    if game_config.difficulty == "peaceful":
+        for mob in list(active_mobs):
+            active_mobs.remove(mob)
+            destroy(mob)
+        return
     dt = min(time.dt, 0.05)
     spawn_cooldown -= dt
     if spawn_cooldown > 0 or player is None:
@@ -1381,17 +1388,29 @@ def _render_menu_overlay(menu_snap):
             _refresh_settings_labels()
     if pause_overlay is not None:
         pause_overlay.enabled = False
+    if held_item is not None:
+        held_item.enabled = menu_snap.mouse_locked and player is not None
+    if player is not None and getattr(player, "cursor", None) is not None:
+        player.cursor.enabled = menu_snap.mouse_locked
 
 
 def _process_menu_actions():
     """Execute declarative MenuAction commands emitted by MenuController."""
+    global ACTIVE_WORLD_DIR, save_manager
     for action in menu_controller.drain_actions():
         if action.kind == "save_world":
             save_game()
             if player is not None:
                 FloatingCombatText("SAVED!", player.position + Vec3(0, 1.8, 0), color.cyan, scale=1.5)
+        elif action.kind in ("launch_world", "create_world"):
+            ACTIVE_WORLD_DIR = Path(action.payload["world_dir"])
+            save_manager = WorldSaveManager(ACTIVE_WORLD_DIR)
+            unload_world()
+            _init_initial_world(load_existing=(action.kind == "launch_world"))
         elif action.kind == "save_and_quit_to_title":
-            save_game()
+            if action.payload.get("save", False):
+                save_game()
+            unload_world()
         elif action.kind == "apply_config":
             cfg = config_manager.config
             camera.fov = cfg.fov
@@ -1399,7 +1418,8 @@ def _process_menu_actions():
             if perf_hud is not None:
                 perf_hud.enabled = cfg.show_debug_hud
         elif action.kind == "quit_app":
-            save_game()
+            if action.payload.get("save", False):
+                save_game()
             application.quit()
 
 
@@ -1413,12 +1433,12 @@ def _init_menu_ui():
         model='quad',
         color=color.rgba(0.05, 0.07, 0.12, 0.72),
         scale=(2, 2),
-        z=0.1,
+        z=-0.5,
         enabled=False,
     )
 
     # 1. Title Screen Panel
-    _title_panel = Entity(parent=camera.ui, enabled=False)
+    _title_panel = Entity(parent=camera.ui, z=-1.0, enabled=False)
     Text(
         parent=_title_panel,
         text="MINERIA",
@@ -1436,16 +1456,13 @@ def _init_menu_ui():
         color=color.azure,
     )
 
-    def _on_play():
-        menu_controller._reset_to(MenuScreen.IN_GAME)
-
     Button(
         parent=_title_panel,
         text="Play",
         scale=(0.34, 0.075),
         y=0.05,
         color=rgb255(46, 139, 87),
-        on_click=_on_play,
+        on_click=lambda: menu_controller.play_default_or_new(SAVES_ROOT, fallback_seed=seed_val),
     )
     Button(
         parent=_title_panel,
@@ -1465,7 +1482,7 @@ def _init_menu_ui():
     )
 
     # 2. Pause Screen Panel
-    _pause_panel = Entity(parent=camera.ui, enabled=False)
+    _pause_panel = Entity(parent=camera.ui, z=-1.0, enabled=False)
     Text(
         parent=_pause_panel,
         text="PAUSED",
@@ -1516,7 +1533,7 @@ def _init_menu_ui():
     )
 
     # 3. Settings Screen Panel
-    _settings_panel = Entity(parent=camera.ui, enabled=False)
+    _settings_panel = Entity(parent=camera.ui, z=-1.0, enabled=False)
     Text(
         parent=_settings_panel,
         text="SETTINGS",
@@ -1571,11 +1588,11 @@ def _init_menu_ui():
     )
     Button(
         parent=_settings_panel, text="Apply", scale=(0.19, 0.07), x=-0.11, y=-0.24,
-        color=rgb255(46, 139, 87), on_click=menu_controller.apply_settings,
+        color=rgb255(46, 139, 87), on_click=menu_controller.apply_settings_and_back,
     )
     Button(
         parent=_settings_panel, text="Back", scale=(0.19, 0.07), x=0.11, y=-0.24,
-        color=rgb255(110, 60, 60), on_click=menu_controller.discard_settings,
+        color=rgb255(110, 60, 60), on_click=menu_controller.go_back,
     )
     _refresh_settings_labels()
 
@@ -2004,16 +2021,49 @@ def save_game(world_name="Default World"):
     logger.info("Saved world (%d chunks) and player state to %s", written, ACTIVE_WORLD_DIR)
 
 
+def unload_world() -> None:
+    """Destroy all active world entities and clear chunk/entity state for Title or reload."""
+    global player
+    for coord in list(chunks.keys()):
+        c = chunks.pop(coord, None)
+        if c is not None:
+            destroy(c.entity)
+    for coord in list(fluid_chunks.keys()):
+        fc = fluid_chunks.pop(coord, None)
+        if fc is not None:
+            destroy(fc)
+    for mob in list(active_mobs):
+        active_mobs.remove(mob)
+        destroy(mob)
+    for drop in list(active_drops):
+        active_drops.remove(drop)
+        destroy(drop)
+    if player is not None:
+        if getattr(player, "cursor", None) is not None:
+            destroy(player.cursor)
+        camera.parent = scene
+        destroy(player)
+        player = None
+    chunk_store.clear()
+    generated_chunks.clear()
+    dirty_chunks.clear()
+
+
 def load_saved_world_into_store():
     """Returns (WorldMetadata, PlayerState | None) if a valid save exists, else (None, None)."""
-    global world_generator
+    global world_generator, seed_val, time_of_day
     if not save_manager.metadata_path.exists():
         return None, None
     try:
         meta, _ = save_manager.load_world(chunk_store)
+        seed_val = meta.seed
         world_generator = WorldGenerator(seed=meta.seed)
+        game_session.generator = world_generator
+        time_of_day = meta.time_of_day
+        day_cycle.time_of_day = meta.time_of_day
         for coord in chunk_store.columns:
             generated_chunks.add(coord)
+            light_engine.initialize_chunk(coord[0], coord[1])
         try:
             p_state = load_player_state(ACTIVE_WORLD_DIR)
         except SaveCorruptionError:
@@ -2024,15 +2074,23 @@ def load_saved_world_into_store():
         return None, None
 
 
-def _init_initial_world() -> None:
-    """Generate starting chunks around origin, spawn player controller, and spawn initial slimes."""
-    global player, last_cx, last_cz, player_chunk
+def _init_initial_world(load_existing: bool = False) -> None:
+    """Generate or load starting chunks, spawn player controller, and spawn initial slimes."""
+    global player, last_cx, last_cz, player_chunk, player_hp, player_max_hp
+
+    meta, p_state = load_saved_world_into_store() if load_existing else (None, None)
 
     for cz in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
         for cx in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
             generate_chunk_data(cx, cz)
 
-    spawn_x, surface_y, spawn_z = find_safe_spawn(0, 0)
+    if p_state is not None:
+        spawn_x, spawn_y, spawn_z = p_state.position
+        player_hp = p_state.hp
+        player_max_hp = p_state.max_hp
+    else:
+        spawn_x, surface_y, spawn_z = find_safe_spawn(0, 0)
+        spawn_y = surface_y + 0.5
 
     for dz in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
         for dx in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
@@ -2041,15 +2099,19 @@ def _init_initial_world() -> None:
             chunks[coord] = c
             c.build_mesh()
 
-    player = VoxelPlayerController(position=Vec3(spawn_x, surface_y + 0.5, spawn_z))
+    player = VoxelPlayerController(position=Vec3(spawn_x, spawn_y, spawn_z))
+    if p_state is not None:
+        player.rotation_y = p_state.rotation_y
+        player.camera_pivot.rotation_x = p_state.camera_pitch
     last_cx, last_cz = get_chunk_coord(player.x, player.z)
     player_chunk = (last_cx, last_cz)
     update_frustum_culling()
 
-    s1_y = get_terrain_height(spawn_x + 7, spawn_z + 5)
-    Slime(is_green=False, position=Vec3(spawn_x + 7, s1_y + 1.0, spawn_z + 5))
-    s2_y = get_terrain_height(spawn_x - 8, spawn_z + 6)
-    Slime(is_green=True, position=Vec3(spawn_x - 8, s2_y + 1.0, spawn_z + 6))
+    if game_config.difficulty != "peaceful":
+        s1_y = get_terrain_height(spawn_x + 7, spawn_z + 5)
+        Slime(is_green=False, position=Vec3(spawn_x + 7, s1_y + 1.0, spawn_z + 5))
+        s2_y = get_terrain_height(spawn_x - 8, spawn_z + 6)
+        Slime(is_green=True, position=Vec3(spawn_x - 8, s2_y + 1.0, spawn_z + 6))
 
     update_held_item()
     update_hearts_hud()
@@ -2076,10 +2138,11 @@ def bootstrap(start_in_menu: bool = False) -> None:
     logger.info("Initializing dynamic Minecraft world + Terraria entities...")
     audio_bus.subscribe(_play_ursina_audio)
     _init_hud_and_atmosphere()
-    _init_initial_world()
     if start_in_menu:
         menu_controller._reset_to(MenuScreen.TITLE)
         _render_menu_overlay(menu_controller.poll_snapshot(force=True))
+    else:
+        _init_initial_world()
     _bootstrapped = True
 
 
