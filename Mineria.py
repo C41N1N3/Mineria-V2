@@ -25,6 +25,7 @@ from mineria.blocks.registry import (
 from mineria.world.coordinates import CHUNK_SIZE, get_chunk_coord
 from mineria.world.chunk_storage import ChunkStore, BLOCK_TO_ID, WorldView
 from mineria.world.noise import FastPerlin2D
+from mineria.world.generator import WorldGenerator
 from mineria.physics.raycast import voxel_raycast, set_default_world
 from mineria.entities.combat import calculate_damage_mitigation, calculate_knockback
 from mineria.entities.attack import (
@@ -97,6 +98,7 @@ seed_val = random.randint(1000, 99999)
 noise_base = FastPerlin2D(octaves=2, seed=seed_val)
 noise_detail = FastPerlin2D(octaves=4, seed=seed_val + 1)
 tree_noise = FastPerlin2D(octaves=2, seed=seed_val + 2)
+world_generator = WorldGenerator(seed=seed_val)
 
 def set_block(x, y, z, block):
     chunk_store.set_block(x, y, z, block)
@@ -106,88 +108,14 @@ def del_block(x, y, z):
     chunk_store.del_block(x, y, z)
     dirty_chunks.add(get_chunk_coord(x, z))
 
-_terrain_height_cache = {}
-
 def get_terrain_height(x, z):
-    key = (x, z)
-    h = _terrain_height_cache.get(key)
-    if h is None:
-        base_h = noise_base.noise2d(x / 48.0, z / 48.0) * 8
-        detail_h = noise_detail.noise2d(x / 18.0, z / 18.0) * 3
-        h = math.floor(base_h + detail_h) + 6
-        _terrain_height_cache[key] = h
-    return h
+    return world_generator.get_height(x, z)
 
 def generate_chunk_data(cx, cz):
     if (cx, cz) in generated_chunks:
         return
-
-    touched_neighbors = set()
-    col = chunk_store.get_or_create_column(cx, cz)
-    col_set = col.set_local
-    get_bid = chunk_store.get_block_id
-    get_h = get_terrain_height
-    t_noise = tree_noise
-
-    def _place_leaf(bx, by, bz):
-        if get_bid(bx, by, bz) == 0:
-            chunk_store.set_block(bx, by, bz, 'leaves')
-            nc = get_chunk_coord(bx, bz)
-            if nc != (cx, cz):
-                touched_neighbors.add(nc)
-
-    x_start = cx * CHUNK_SIZE
-    z_start = cz * CHUNK_SIZE
-
-    for lz in range(CHUNK_SIZE):
-        z = z_start + lz
-        for lx in range(CHUNK_SIZE):
-            x = x_start + lx
-            h = get_h(x, z)
-
-            # Surface layers (direct chunk-local bytearray writes)
-            col_set(lx, h, lz, _ID_GRASS)
-            col_set(lx, h - 1, lz, _ID_DIRT)
-            col_set(lx, h - 2, lz, _ID_DIRT)
-
-            # Solid underground strata (Bedrock, Stone & Ores) - NO swiss cheese holes!
-            for y in range(-8, h - 2):
-                if y == -8:
-                    col_set(lx, y, lz, _ID_BEDROCK)
-                    continue
-
-                hval = (x * 73856093 ^ y * 19349663 ^ z * 83492791) & 0xFFFFFF
-                ore_roll = hval % 1000
-                if y < -5 and ore_roll < 15:
-                    col_set(lx, y, lz, _ID_DIAMOND_ORE)
-                elif y < -2 and ore_roll < 35:
-                    col_set(lx, y, lz, _ID_GOLD_ORE)
-                elif y < h - 4 and ore_roll < 90:
-                    col_set(lx, y, lz, _ID_IRON_ORE)
-                elif ore_roll < 170:
-                    col_set(lx, y, lz, _ID_COAL_ORE)
-                else:
-                    col_set(lx, y, lz, _ID_STONE)
-
-            # Oak trees (sample cell center so 2-octave lattice corners never zero out on x%6==0)
-            if x % 6 == 0 and z % 6 == 0:
-                if t_noise.noise2d((x + 3.0) / 12.0, (z + 3.0) / 12.0) > 0.16:
-                    trunk_height = 4
-                    for th in range(1, trunk_height + 1):
-                        col_set(lx, h + th, lz, _ID_WOOD)
-                    top_y = h + trunk_height
-                    for ox in range(-2, 3):
-                        for oz in range(-2, 3):
-                            for ly in range(top_y - 1, top_y + 1):
-                                if abs(ox) == 2 and abs(oz) == 2:
-                                    continue
-                                _place_leaf(x + ox, ly, z + oz)
-                    for ox in range(-1, 2):
-                        for oz in range(-1, 2):
-                            _place_leaf(x + ox, top_y + 1, z + oz)
-                    col_set(lx, top_y + 2, lz, _ID_LEAVES)
-
     generated_chunks.add((cx, cz))
+    touched_neighbors = world_generator.generate_chunk(cx, cz, chunk_store)
     for nc in touched_neighbors:
         if nc in chunks and chunks[nc].has_mesh:
             chunks[nc].build_mesh()
@@ -1563,6 +1491,7 @@ def save_game(world_name="Default World"):
     meta = WorldMetadata(
         world_name=world_name,
         seed=seed_val,
+        generator_version=world_generator.generator_version,
         time_of_day=time_of_day,
         spawn_position=(player.x, player.y, player.z),
     )
@@ -1585,10 +1514,12 @@ def save_game(world_name="Default World"):
 
 def load_saved_world_into_store():
     """Returns (WorldMetadata, PlayerState | None) if a valid save exists, else (None, None)."""
+    global world_generator
     if not save_manager.metadata_path.exists():
         return None, None
     try:
         meta, _ = save_manager.load_world(chunk_store)
+        world_generator = WorldGenerator(seed=meta.seed)
         for coord in chunk_store.columns:
             generated_chunks.add(coord)
         try:

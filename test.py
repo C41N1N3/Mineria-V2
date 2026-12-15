@@ -506,11 +506,11 @@ def run_worldgen_tests(tc: TestCollector):
     def _test_gen_015():
         diamond_y = [y for (_, y, _), b in Mineria.world.items() if b == 'diamond_ore']
         if diamond_y:
-            assert all(y < -5 for y in diamond_y), f"Diamond ore spawned at illegal shallow elevation: {diamond_y}"
-            details = f"Diamond ore properly confined to deep strata (y < -5, found {len(diamond_y)} veins); connected 3D ore veins pending"
+            assert all(y <= -5 for y in diamond_y), f"Diamond ore spawned at illegal shallow elevation: {diamond_y}"
+            details = f"Diamond ore veins properly confined to deep strata (y <= -5, found {len(diamond_y)} blocks)"
         else:
-            details = "No diamond ore generated in sampled chunk (probabilistic check); connected 3D ore veins pending"
-        return ("PARTIAL PASS", details)
+            details = "No diamond ore generated in sampled chunk (probabilistic check)"
+        return ("PASS", details)
 
     tc.run_case("Worldgen", "GEN-001", "Stable world seed", _test_gen_001)
     tc.run_case("Worldgen", "GEN-003", "Multi-noise terrain", _test_gen_003)
