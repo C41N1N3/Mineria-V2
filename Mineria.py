@@ -27,6 +27,13 @@ from mineria.world.chunk_storage import ChunkStore, BLOCK_TO_ID, WorldView
 from mineria.world.noise import FastPerlin2D
 from mineria.physics.raycast import voxel_raycast, set_default_world
 from mineria.entities.combat import calculate_damage_mitigation, calculate_knockback
+from mineria.entities.attack import (
+    AttackCooldown,
+    InvulnerabilityTracker,
+    resolve_attack,
+    resolve_weapon_attack,
+)
+from mineria.entities.gear import DamageType, EquipmentLoadout, get_weapon_spec
 from mineria.core.logger import get_logger
 from mineria.rendering.atlas_shader import create_voxel_tiling_shader, load_atlas_texture_array
 from mineria.rendering.mesh_builder import build_chunk_mesh_greedy
@@ -938,6 +945,9 @@ player_max_hp = 100
 player_hp = 100
 player_defense = 4
 player_iframe_timer = 0.0
+player_equipment = EquipmentLoadout()
+player_attack_cooldown = AttackCooldown()
+player_iframes = InvulnerabilityTracker(default_duration=0.65)
 
 hurt_vignette = None
 hearts_fg = []
@@ -954,29 +964,33 @@ def update_hearts_hud():
 
 def damage_player(raw_damage, kb_direction):
     global player_hp, player_iframe_timer
-    if player_iframe_timer > 0:
+    if player_iframe_timer <= 0.0 and player_iframes.remaining > 0.0:
+        player_iframes.reset()
+    kb_tuple = (kb_direction.x, 0.0, kb_direction.z) if hasattr(kb_direction, 'x') else (kb_direction[0], 0.0, kb_direction[2])
+    hit = resolve_attack(
+        raw_damage=raw_damage,
+        target_defense=player_equipment.total_defense(player_defense),
+        kb_direction=kb_tuple,
+        kb_force=5.5,
+        target_kb_resist=player_equipment.total_knockback_resist(0.1),
+        damage_type=DamageType.CONTACT,
+        iframes=player_iframes,
+    )
+    if not hit.applied:
         return
-        
-    mitigated = calculate_damage_mitigation(raw_damage, player_defense)
-    player_hp -= mitigated
-    player_iframe_timer = 0.65
-    
+
+    player_hp -= hit.damage
+    player_iframe_timer = player_iframes.remaining
     hurt_vignette.enabled = True
     hurt_vignette.color = color.rgba(1, 0, 0, 0.35)
     hurt_vignette.animate_color(color.clear, duration=0.25)
     invoke(setattr, hurt_vignette, 'enabled', False, delay=0.28)
-    
-    kb_x, _, kb_z = calculate_knockback(
-        (kb_direction.x, 0.0, kb_direction.z) if hasattr(kb_direction, 'x') else (kb_direction[0], 0.0, kb_direction[2]),
-        force=5.5,
-        knockback_resist=0.1,
-    )
-    player.kb_vx = kb_x
-    player.kb_vz = kb_z
+
+    player.kb_vx, _, player.kb_vz = hit.knockback
     player.vy = 4.0
-    FloatingCombatText(f"-{mitigated}", player.position + Vec3(0, 1.6, 0), color.red, scale=1.8)
+    FloatingCombatText(f"-{hit.damage}", player.position + Vec3(0, 1.6, 0), color.red, scale=1.8)
     update_hearts_hud()
-    
+
     if player_hp <= 0:
         respawn_player()
 
@@ -1358,8 +1372,9 @@ def update():
     global last_cx, last_cz, player_iframe_timer, _last_coord_text
     
     dt = min(time.dt, 0.05)
-    if player_iframe_timer > 0:
-        player_iframe_timer = max(0.0, player_iframe_timer - dt)
+    player_iframes.tick(dt)
+    player_attack_cooldown.tick(dt)
+    player_iframe_timer = player_iframes.remaining
         
     # Void fall protection: immediately restore player to surface if falling out of world
     if player.y < -12:
@@ -1454,17 +1469,20 @@ def input(key):
         application.quit()
         
     if key == 'left mouse down':
+        sel = player_inventory.selected_stack
+        weapon = get_weapon_spec(sel.item_id if sel is not None else None)
+        if not player_attack_cooldown.trigger(weapon.use_time):
+            return
         arm_swing()
-        
+
         block_hit = voxel_raycast(camera.world_position, camera.forward, max_distance=6.0, world_dict=chunk_store)
-        mob_reach = min(4.8, block_hit['distance']) if block_hit else 4.8
+        mob_reach = min(weapon.reach, block_hit['distance']) if block_hit else weapon.reach
         hit_mob = find_melee_target(camera.world_position, camera.forward, mob_reach, active_mobs)
-                    
+
         if hit_mob:
-            sel = player_inventory.selected_stack
-            weapon_damage = sel.item_def.damage if (sel is not None and sel.item_def.damage > 0) else 14
-            kb_dir = camera.forward
-            hit_mob.take_damage(weapon_damage, kb_dir)
+            kb_dir = (camera.forward.x, camera.forward.y, camera.forward.z)
+            result = resolve_weapon_attack(weapon, hit_mob.defense, kb_dir, hit_mob.knockback_resist)
+            hit_mob.take_damage(result.damage, camera.forward)
             return
                 
     elif key == 'right mouse down':
