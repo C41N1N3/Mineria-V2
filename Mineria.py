@@ -44,6 +44,7 @@ from mineria.core.logger import get_logger
 from mineria.core.config import ConfigManager
 from mineria.core.session import GameSession
 from mineria.ui.hud_viewmodel import HudViewModel
+from mineria.ui.menu_controller import MenuScreen
 from mineria.rendering.atlas_shader import create_voxel_tiling_shader, load_atlas_texture_array
 from mineria.rendering.mesh_builder import build_chunk_mesh_greedy
 from mineria.rendering.fluid_mesher import build_fluid_chunk_mesh, sort_transparent_indices
@@ -1361,6 +1362,248 @@ _last_coord_text = ""
 perf_hud = None
 pause_overlay = None
 particle_entity = None
+_menu_backdrop = None
+_title_panel = None
+_pause_panel = None
+_settings_panel = None
+_settings_buttons = {}
+
+_DIFFICULTIES = ("peaceful", "normal", "hard")
+_FOV_OPTIONS = (70.0, 80.0, 90.0, 100.0)
+_VOL_OPTIONS = (0.0, 0.5, 0.8, 1.0)
+
+
+def _refresh_settings_labels():
+    draft = getattr(menu_controller, "_settings_draft", None) or {}
+    diff = draft.get("difficulty", game_config.difficulty)
+    dbg = draft.get("show_debug_hud", game_config.show_debug_hud)
+    fov = float(draft.get("fov", game_config.fov))
+    vol = float(draft.get("master_volume", game_config.master_volume))
+    if "difficulty" in _settings_buttons:
+        _settings_buttons["difficulty"].text = f"Difficulty: {str(diff).upper()}"
+    if "debug_hud" in _settings_buttons:
+        _settings_buttons["debug_hud"].text = f"Debug HUD (F3): {'ON' if dbg else 'OFF'}"
+    if "fov" in _settings_buttons:
+        _settings_buttons["fov"].text = f"FOV: {int(round(fov))}"
+    if "master_volume" in _settings_buttons:
+        _settings_buttons["master_volume"].text = f"Master Volume: {int(round(vol * 100))}%"
+
+
+def _render_menu_overlay(menu_snap):
+    """Sync Ursina menu panels and mouse lock from a MenuSnapshot."""
+    mouse.locked = menu_snap.mouse_locked
+    mouse.visible = not menu_snap.mouse_locked
+    screen = menu_snap.screen
+    show_any = screen in (MenuScreen.TITLE, MenuScreen.PAUSE, MenuScreen.SETTINGS)
+    if _menu_backdrop is not None:
+        _menu_backdrop.enabled = show_any
+    if _title_panel is not None:
+        _title_panel.enabled = (screen == MenuScreen.TITLE)
+    if _pause_panel is not None:
+        _pause_panel.enabled = (screen == MenuScreen.PAUSE)
+    if _settings_panel is not None:
+        _settings_panel.enabled = (screen == MenuScreen.SETTINGS)
+        if screen == MenuScreen.SETTINGS:
+            _refresh_settings_labels()
+    if pause_overlay is not None:
+        pause_overlay.enabled = False
+
+
+def _process_menu_actions():
+    """Execute declarative MenuAction commands emitted by MenuController."""
+    for action in menu_controller.drain_actions():
+        if action.kind == "save_world":
+            save_game()
+            if player is not None:
+                FloatingCombatText("SAVED!", player.position + Vec3(0, 1.8, 0), color.cyan, scale=1.5)
+        elif action.kind == "save_and_quit_to_title":
+            save_game()
+        elif action.kind == "apply_config":
+            cfg = config_manager.config
+            camera.fov = cfg.fov
+            frame_profiler.enabled = cfg.show_debug_hud
+            if perf_hud is not None:
+                perf_hud.enabled = cfg.show_debug_hud
+        elif action.kind == "quit_app":
+            save_game()
+            application.quit()
+
+
+def _init_menu_ui():
+    """Create clickable Ursina Title, Pause, and Settings overlays driven by MenuController."""
+    global _menu_backdrop, _title_panel, _pause_panel, _settings_panel
+    _settings_buttons.clear()
+
+    _menu_backdrop = Entity(
+        parent=camera.ui,
+        model='quad',
+        color=color.rgba(0.05, 0.07, 0.12, 0.72),
+        scale=(2, 2),
+        z=0.1,
+        enabled=False,
+    )
+
+    # 1. Title Screen Panel
+    _title_panel = Entity(parent=camera.ui, enabled=False)
+    Text(
+        parent=_title_panel,
+        text="MINERIA",
+        origin=(0, 0),
+        y=0.28,
+        scale=3.5,
+        color=color.white,
+    )
+    Text(
+        parent=_title_panel,
+        text="Minecraft World + Terraria Survival",
+        origin=(0, 0),
+        y=0.19,
+        scale=1.2,
+        color=color.azure,
+    )
+
+    def _on_play():
+        menu_controller._reset_to(MenuScreen.IN_GAME)
+
+    Button(
+        parent=_title_panel,
+        text="Play",
+        scale=(0.34, 0.075),
+        y=0.05,
+        color=rgb255(46, 139, 87),
+        on_click=_on_play,
+    )
+    Button(
+        parent=_title_panel,
+        text="Settings",
+        scale=(0.34, 0.075),
+        y=-0.05,
+        color=rgb255(60, 75, 100),
+        on_click=menu_controller.open_settings,
+    )
+    Button(
+        parent=_title_panel,
+        text="Quit",
+        scale=(0.34, 0.075),
+        y=-0.15,
+        color=rgb255(140, 50, 50),
+        on_click=menu_controller.quit_app,
+    )
+
+    # 2. Pause Screen Panel
+    _pause_panel = Entity(parent=camera.ui, enabled=False)
+    Text(
+        parent=_pause_panel,
+        text="PAUSED",
+        origin=(0, 0),
+        y=0.26,
+        scale=2.6,
+        color=color.white,
+    )
+    Button(
+        parent=_pause_panel,
+        text="Resume",
+        scale=(0.34, 0.07),
+        y=0.12,
+        color=rgb255(46, 139, 87),
+        on_click=menu_controller.resume,
+    )
+    Button(
+        parent=_pause_panel,
+        text="Save World",
+        scale=(0.34, 0.07),
+        y=0.03,
+        color=rgb255(55, 95, 135),
+        on_click=menu_controller.quick_save,
+    )
+    Button(
+        parent=_pause_panel,
+        text="Settings",
+        scale=(0.34, 0.07),
+        y=-0.06,
+        color=rgb255(60, 75, 100),
+        on_click=menu_controller.open_settings,
+    )
+    Button(
+        parent=_pause_panel,
+        text="Main Menu",
+        scale=(0.34, 0.07),
+        y=-0.15,
+        color=rgb255(120, 85, 45),
+        on_click=menu_controller.save_and_quit_to_title,
+    )
+    Button(
+        parent=_pause_panel,
+        text="Quit Game",
+        scale=(0.34, 0.07),
+        y=-0.24,
+        color=rgb255(140, 50, 50),
+        on_click=menu_controller.quit_app,
+    )
+
+    # 3. Settings Screen Panel
+    _settings_panel = Entity(parent=camera.ui, enabled=False)
+    Text(
+        parent=_settings_panel,
+        text="SETTINGS",
+        origin=(0, 0),
+        y=0.28,
+        scale=2.4,
+        color=color.white,
+    )
+
+    def _cycle_difficulty():
+        draft = getattr(menu_controller, "_settings_draft", {})
+        cur = draft.get("difficulty", game_config.difficulty)
+        idx = (_DIFFICULTIES.index(cur) + 1) % len(_DIFFICULTIES) if cur in _DIFFICULTIES else 1
+        menu_controller.set_setting("difficulty", _DIFFICULTIES[idx])
+        _refresh_settings_labels()
+
+    def _toggle_debug():
+        draft = getattr(menu_controller, "_settings_draft", {})
+        cur = bool(draft.get("show_debug_hud", game_config.show_debug_hud))
+        menu_controller.set_setting("show_debug_hud", not cur)
+        _refresh_settings_labels()
+
+    def _cycle_fov():
+        draft = getattr(menu_controller, "_settings_draft", {})
+        cur = float(draft.get("fov", game_config.fov))
+        nxt = next((v for v in _FOV_OPTIONS if v > cur + 0.5), _FOV_OPTIONS[0])
+        menu_controller.set_setting("fov", nxt)
+        _refresh_settings_labels()
+
+    def _cycle_vol():
+        draft = getattr(menu_controller, "_settings_draft", {})
+        cur = float(draft.get("master_volume", game_config.master_volume))
+        nxt = next((v for v in _VOL_OPTIONS if v > cur + 0.05), _VOL_OPTIONS[0])
+        menu_controller.set_setting("master_volume", nxt)
+        _refresh_settings_labels()
+
+    _settings_buttons["difficulty"] = Button(
+        parent=_settings_panel, text="", scale=(0.42, 0.068), y=0.14,
+        color=rgb255(60, 75, 100), on_click=_cycle_difficulty,
+    )
+    _settings_buttons["debug_hud"] = Button(
+        parent=_settings_panel, text="", scale=(0.42, 0.068), y=0.05,
+        color=rgb255(60, 75, 100), on_click=_toggle_debug,
+    )
+    _settings_buttons["fov"] = Button(
+        parent=_settings_panel, text="", scale=(0.42, 0.068), y=-0.04,
+        color=rgb255(60, 75, 100), on_click=_cycle_fov,
+    )
+    _settings_buttons["master_volume"] = Button(
+        parent=_settings_panel, text="", scale=(0.42, 0.068), y=-0.13,
+        color=rgb255(60, 75, 100), on_click=_cycle_vol,
+    )
+    Button(
+        parent=_settings_panel, text="Apply", scale=(0.19, 0.07), x=-0.11, y=-0.24,
+        color=rgb255(46, 139, 87), on_click=menu_controller.apply_settings,
+    )
+    Button(
+        parent=_settings_panel, text="Back", scale=(0.19, 0.07), x=0.11, y=-0.24,
+        color=rgb255(110, 60, 60), on_click=menu_controller.discard_settings,
+    )
+    _refresh_settings_labels()
 
 SOUND_ASSET_MAP = {}
 _active_music_audio = None
@@ -1444,10 +1687,8 @@ def update():
         # Menu / pause state machine & audio bus tick
         menu_snap = menu_controller.poll_snapshot()
         if menu_snap is not None:
-            mouse.locked = menu_snap.mouse_locked
-            mouse.visible = not menu_snap.mouse_locked
-            if pause_overlay is not None:
-                pause_overlay.enabled = menu_snap.simulation_paused
+            _render_menu_overlay(menu_snap)
+        _process_menu_actions()
 
         audio_bus.advance_time(dt)
         if player is not None:
@@ -1601,7 +1842,21 @@ def craft_recipe(recipe_id, times=1):
 
 def input(key):
     global selected_block_idx
-    
+
+    if key == 'escape':
+        if menu_controller.screen == MenuScreen.TITLE:
+            menu_controller.quit_app()
+        else:
+            menu_controller.handle_escape()
+        return
+    elif key == 'p':
+        if menu_controller.screen in (MenuScreen.IN_GAME, MenuScreen.PAUSE):
+            menu_controller.handle_escape()
+        return
+
+    if menu_controller.simulation_paused:
+        return
+
     if key in ['1', '2', '3', '4', '5', '6', '7', '8', '9']:
         selected_block_idx = player_inventory.select_slot(int(key) - 1)
         update_held_item()
@@ -1619,8 +1874,6 @@ def input(key):
         frame_profiler.enabled = new_state
         if perf_hud is not None:
             perf_hud.enabled = new_state
-    elif key == 'p':
-        menu_controller.handle_escape()
     elif key == 'c':
         station = get_active_crafting_station()
         craftable = CraftingEngine.list_craftable(player_inventory, station=station)
@@ -1630,9 +1883,6 @@ def input(key):
         save_game()
         if player is not None:
             FloatingCombatText("SAVED!", player.position + Vec3(0, 1.8, 0), color.cyan, scale=1.5)
-    elif key == 'escape':
-        save_game()
-        application.quit()
         
     if key == 'left mouse down':
         sel = player_inventory.selected_stack
@@ -1749,7 +1999,8 @@ def _init_hud_and_atmosphere() -> None:
 
     Text(text="Terraria Health:", position=window.top_right + Vec2(-0.32, -0.035), scale=1.0, color=color.white)
     Text(text="1-9: Select Block | Left Click: Attack / Mine | Right Click: Place", position=window.bottom_left + Vec2(0.04, 0.04), scale=0.9, color=color.light_gray)
-    Text(text="ESC: Quit", position=window.bottom_left + Vec2(0.04, 0.08), scale=0.8, color=color.dark_gray)
+    Text(text="ESC / P: Pause Menu | F3: Profiler | F5: Save", position=window.bottom_left + Vec2(0.04, 0.08), scale=0.8, color=color.dark_gray)
+    _init_menu_ui()
 
 
 def save_game(world_name="Default World"):
@@ -1830,7 +2081,7 @@ def _init_initial_world() -> None:
     update_hearts_hud()
 
 
-def bootstrap() -> None:
+def bootstrap(start_in_menu: bool = False) -> None:
     """Initialize the Ursina runtime, atmosphere, HUD, and starting world once."""
     global _bootstrapped, app, atlas, chunk_tile_array, chunk_tiling_shader
     if _bootstrapped:
@@ -1852,13 +2103,16 @@ def bootstrap() -> None:
     audio_bus.subscribe(_play_ursina_audio)
     _init_hud_and_atmosphere()
     _init_initial_world()
+    if start_in_menu:
+        menu_controller._reset_to(MenuScreen.TITLE)
+        _render_menu_overlay(menu_controller.poll_snapshot(force=True))
     _bootstrapped = True
 
 
 def main() -> None:
-    """Bootstrap engine subsystems and start the interactive Ursina main loop."""
-    bootstrap()
-    logger.info("Mineria Engine loaded! Minecraft generation + Terraria entities running.")
+    """Bootstrap engine subsystems and start the interactive Ursina main loop at the Main Menu."""
+    bootstrap(start_in_menu=True)
+    logger.info("Mineria Engine loaded! Starting at Main Menu.")
     app.run()
 
 
