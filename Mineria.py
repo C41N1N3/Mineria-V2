@@ -38,6 +38,8 @@ from mineria.entities.attack import (
 )
 from mineria.entities.gear import DamageType, EquipmentLoadout, get_weapon_spec
 from mineria.core.logger import get_logger
+from mineria.core.config import ConfigManager
+from mineria.ui.hud_viewmodel import HudViewModel
 from mineria.rendering.atlas_shader import create_voxel_tiling_shader, load_atlas_texture_array
 from mineria.rendering.mesh_builder import build_chunk_mesh_greedy
 from mineria.inventory import create_starter_inventory
@@ -82,6 +84,8 @@ chunk_build_queue = []  # Time-sliced queue for background chunk generation
 queued_chunk_set = set()
 SAVES_ROOT = PROJECT_DIR / "saves"
 ACTIVE_WORLD_DIR = SAVES_ROOT / "default"
+config_manager = ConfigManager(SAVES_ROOT / "config.json")
+game_config = config_manager.load()
 save_manager = WorldSaveManager(ACTIVE_WORLD_DIR)
 dirty_chunks = set()
 
@@ -394,7 +398,7 @@ def process_chunk_queue(max_per_frame=1):
         generate_fn=lambda cx, cz: generate_chunk_data(cx, cz),
         mesh_fn=_mesh_chunk_cb,
         unload_fn=_unload_chunk_cb,
-        budget_ms=4.0,
+        budget_ms=game_config.mesh_budget_ms,
         max_gen=max_per_frame,
         max_mesh=max(2, max_per_frame * 2),
         max_evict=2,
@@ -868,6 +872,13 @@ player_iframe_timer = 0.0
 player_equipment = EquipmentLoadout()
 player_attack_cooldown = AttackCooldown()
 player_iframes = InvulnerabilityTracker(default_duration=0.65)
+hud_vm = HudViewModel(
+    player_inventory,
+    equipment=player_equipment,
+    config=game_config,
+    hp=player_hp,
+    max_hp=player_max_hp,
+)
 
 hurt_vignette = None
 hearts_fg = []
@@ -1337,10 +1348,21 @@ def update():
     elif mining_session.active:
         mining_session.reset()
 
-    new_coord_text = f"XYZ: {int(player.x)}, {int(player.y)}, {int(player.z)} | Chunks: {_rendered_chunk_count}/{len(chunks)} | Active Mobs: {len(active_mobs)}"
-    if new_coord_text != _last_coord_text:
-        _last_coord_text = new_coord_text
-        coord_text.text = new_coord_text
+    hud_vm.update_vitals(player_hp, player_max_hp)
+    hud_vm.update_position(
+        player.x, player.y, player.z,
+        world_generator.get_biome(int(player.x), int(player.z)).display_name,
+    )
+    hud_vm.update_debug_stats(1.0 / max(dt, 1e-4), _rendered_chunk_count, len(chunks))
+
+    snap = hud_vm.sync()
+    if snap is not None:
+        if "hotbar" in snap.changed_sections and hud_text is not None:
+            hud_text.text = f"[{snap.selected_slot + 1}] {snap.selected_label}"
+        if "coords" in snap.changed_sections and coord_text is not None:
+            coord_text.text = snap.coords_label
+        if "health" in snap.changed_sections:
+            update_hearts_hud()
 
 def get_active_crafting_station():
     if player_inventory.has_item("crafting_table", 1):
@@ -1375,6 +1397,10 @@ def input(key):
     elif key == 'scroll down':
         selected_block_idx = player_inventory.scroll_slot(1)
         update_held_item()
+    elif key == game_config.keybinds.get("inventory", "e"):
+        hud_vm.toggle_inventory()
+    elif key == game_config.keybinds.get("debug_hud", "f3"):
+        config_manager.update(show_debug_hud=not game_config.show_debug_hud)
     elif key == 'c':
         station = get_active_crafting_station()
         craftable = CraftingEngine.list_craftable(player_inventory, station=station)
