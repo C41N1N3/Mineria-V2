@@ -31,6 +31,7 @@ from mineria.world.time_cycle import DayNightCycle
 from mineria.entities.spawner import SpawnDirector
 from mineria.entities.boss import BossEncounterManager
 from mineria.rendering.mesh_scheduler import ChunkMeshScheduler
+from mineria.physics import is_aabb_colliding, should_mob_jump_obstacle, step_voxel_body
 from mineria.physics.raycast import voxel_raycast, set_default_world
 from mineria.entities.combat import calculate_damage_mitigation, calculate_knockback
 from mineria.entities.attack import (
@@ -765,7 +766,7 @@ class Slime(TerrariaMob):
         self.is_jumping = False
         
     def update(self):
-        if self.is_dead or player is None:
+        if self.is_dead or player is None or menu_controller.simulation_paused:
             return
             
         dt = min(time.dt, 0.05)
@@ -777,13 +778,21 @@ class Slime(TerrariaMob):
             if self.hurt_timer <= 0:
                 self.color = self.base_color
                 
-        self.velocity.y -= 18.0 * dt
-        self.y += self.velocity.y * dt
         drag = max(0.0, 1.0 - 2.5 * dt)
         self.velocity.x *= drag
         self.velocity.z *= drag
-        
-        on_ground = self.check_ground_collision()
+
+        res = step_voxel_body(
+            chunk_store,
+            x=self.x, foot_y=self.y - self.foot_offset, z=self.z,
+            vx=self.velocity.x, vy=self.velocity.y, vz=self.velocity.z,
+            dt=dt, radius=self.mob_radius, height=self.foot_offset * 1.9,
+            grounded=getattr(self, "on_ground", False), gravity=18.0,
+        )
+        self.x, self.y, self.z = res.x, res.foot_y + self.foot_offset, res.z
+        self.velocity.x, self.velocity.y, self.velocity.z = res.vx, res.vy, res.vz
+        self.on_ground = res.grounded
+        on_ground = res.grounded
         if on_ground:
             if self.is_jumping:
                 self.is_jumping = False
@@ -895,7 +904,7 @@ class Zombie(TerrariaMob):
         self.step_timer = 0.0
         
     def update(self):
-        if self.is_dead or player is None:
+        if self.is_dead or player is None or menu_controller.simulation_paused:
             return
             
         dt = min(time.dt, 0.05)
@@ -904,9 +913,8 @@ class Zombie(TerrariaMob):
             if self.hurt_timer <= 0:
                 self.color = self.base_color
                 
-        self.velocity.y -= 18.0 * dt
-        
         dist = distance_2d(self.position, player.position)
+        dir_to_p = Vec3(0, 0, 0)
         if dist < 24.0:
             dir_to_p = (Vec3(player.x - self.x, 0, player.z - self.z)).normalized()
             self.velocity.x = dir_to_p.x * 2.3
@@ -921,17 +929,22 @@ class Zombie(TerrariaMob):
             self.velocity.x *= drag
             self.velocity.z *= drag
             
-        self.y += self.velocity.y * dt
-        on_ground = self.check_ground_collision()
-        
-        if on_ground and dist < 24.0:
-            next_x = int(round(self.x + self.velocity.x * 0.3))
-            next_y = int(math.floor(self.y - self.foot_offset + 1.0))
-            next_z = int(round(self.z + self.velocity.z * 0.3))
-            if chunk_store.get_block_id(next_x, next_y, next_z) != 0:
-                self.velocity.y = 5.8
-
-        self.move_horizontal_with_collision(dt)
+        res = step_voxel_body(
+            chunk_store,
+            x=self.x, foot_y=self.y - self.foot_offset, z=self.z,
+            vx=self.velocity.x, vy=self.velocity.y, vz=self.velocity.z,
+            dt=dt, radius=self.mob_radius, height=self.foot_offset * 1.9,
+            grounded=getattr(self, "on_ground", False), gravity=18.0,
+        )
+        self.x, self.y, self.z = res.x, res.foot_y + self.foot_offset, res.z
+        self.velocity.x, self.velocity.y, self.velocity.z = res.vx, res.vy, res.vz
+        self.on_ground = res.grounded
+        if dist < 24.0 and should_mob_jump_obstacle(
+            chunk_store, self.x, res.foot_y, self.z,
+            dir_to_p.x, dir_to_p.z, self.mob_radius, self.foot_offset * 1.9,
+            grounded=res.grounded, hit_horizontal=(res.hit_x or res.hit_z),
+        ):
+            self.velocity.y = 5.8
                 
         if distance(self.position, player.position) < 1.4:
             damage_player(self.damage, (player.position - self.position).normalized())
@@ -1115,6 +1128,7 @@ class VoxelPlayerController(Entity):
         self.kb_vz = 0.0
         self.grounded = True
         self.jump_impulse = 8.2
+        self.fall_start_y = None
         
         self.cursor = Entity(parent=camera.ui, model='quad', color=color.white, scale=0.012)
         
@@ -1122,20 +1136,7 @@ class VoxelPlayerController(Entity):
             setattr(self, key, value)
 
     def is_colliding(self, px, py, pz):
-        min_bx = int(math.floor(px - self.radius + 0.5))
-        max_bx = int(math.floor(px + self.radius + 0.5))
-        min_bz = int(math.floor(pz - self.radius + 0.5))
-        max_bz = int(math.floor(pz + self.radius + 0.5))
-        min_by = int(math.floor(py + 0.02 + 0.5))
-        max_by = int(math.floor(py + self.height - 0.02 + 0.5))
-        
-        get_bid = chunk_store.get_block_id
-        for bx in range(min_bx, max_bx + 1):
-            for bz in range(min_bz, max_bz + 1):
-                for by in range(min_by, max_by + 1):
-                    if get_bid(bx, by, bz) != 0:
-                        return True
-        return False
+        return is_aabb_colliding(chunk_store, px, py, pz, self.radius, self.height)
 
     def _update_mouse_look(self):
         self.rotation_y += mouse.velocity[0] * self.mouse_sensitivity[1]
@@ -1144,7 +1145,12 @@ class VoxelPlayerController(Entity):
             -89, 89
         )
 
-    def _update_horizontal_movement(self, dt):
+    def update(self):
+        if menu_controller.simulation_paused:
+            return
+        dt = min(time.dt, 0.05)
+        self._update_mouse_look()
+
         rot_rad = math.radians(self.rotation_y)
         sin_r, cos_r = math.sin(rot_rad), math.cos(rot_rad)
         fwd = Vec3(sin_r, 0, cos_r)
@@ -1156,87 +1162,55 @@ class VoxelPlayerController(Entity):
         if held_keys['d']: move_dir += rgt
         if held_keys['a']: move_dir -= rgt
 
+        fp = fluid_engine.sample_physics(self.x, self.y + 0.5, self.z)
+        sneaking = bool(held_keys['left control'])
+        speed_mult = 0.45 if sneaking else (1.45 if held_keys['left shift'] else 1.0)
+
         move_vx = 0.0
         move_vz = 0.0
-        has_move_input = move_dir.length_squared() > 0
-        if has_move_input:
+        if move_dir.length_squared() > 0:
             move_dir = move_dir.normalized()
-            move_vx = move_dir.x * self.speed
-            move_vz = move_dir.z * self.speed
+            move_vx = move_dir.x * self.speed * speed_mult
+            move_vz = move_dir.z * self.speed * speed_mult
 
-        dx = (move_vx + self.kb_vx) * dt
-        dz = (move_vz + self.kb_vz) * dt
+        if not self.grounded and self.fall_start_y is None:
+            self.fall_start_y = self.y
+        elif not self.grounded and self.vy > 0:
+            self.fall_start_y = max(self.fall_start_y or self.y, self.y)
 
-        if abs(dx) > 1e-6:
-            if not self.is_colliding(self.x + dx, self.y, self.z):
-                self.x += dx
-            elif has_move_input and self.grounded and not self.is_colliding(self.x + dx, self.y + 1.05, self.z) and not self.is_colliding(self.x, self.y + 1.05, self.z):
-                self.y += 1.0
-                self.x += dx
-            else:
-                self.kb_vx = 0.0
-
-        if abs(dz) > 1e-6:
-            if not self.is_colliding(self.x, self.y, self.z + dz):
-                self.z += dz
-            elif has_move_input and self.grounded and not self.is_colliding(self.x, self.y + 1.05, self.z + dz) and not self.is_colliding(self.x, self.y + 1.05, self.z):
-                self.y += 1.0
-                self.z += dz
-            else:
-                self.kb_vz = 0.0
+        res = step_voxel_body(
+            chunk_store,
+            x=self.x, foot_y=self.y, z=self.z,
+            vx=move_vx + self.kb_vx, vy=self.vy, vz=move_vz + self.kb_vz,
+            dt=dt, radius=self.radius, height=self.height,
+            grounded=self.grounded,
+            prevent_ledge_fall=sneaking,
+            in_fluid=fp.in_fluid,
+            fluid_drag=fp.drag,
+            swim_up=bool(held_keys['space']),
+            fall_start_y=self.fall_start_y,
+        )
+        self.x, self.y, self.z = res.x, res.foot_y, res.z
+        self.vy, self.grounded = res.vy, res.grounded
+        if res.hit_x:
+            self.kb_vx = 0.0
+        if res.hit_z:
+            self.kb_vz = 0.0
+        if res.grounded:
+            self.air_time = 0.0
+            self.fall_start_y = None
+            if res.fall_damage > 0:
+                damage_player(res.fall_damage * 5, Vec3(0, 0, 0))
+        else:
+            self.air_time += dt
 
         decay = max(0.0, 1.0 - 8.0 * dt)
         self.kb_vx *= decay
         self.kb_vz *= decay
 
-    def _update_vertical_physics(self, dt):
-        self.vy -= 22.0 * dt
-        self.vy = max(self.vy, -32.0)
-        new_y = self.y + self.vy * dt
-
-        if self.vy <= 0:
-            min_bx = int(math.floor(self.x - self.radius + 0.5))
-            max_bx = int(math.floor(self.x + self.radius + 0.5))
-            min_bz = int(math.floor(self.z - self.radius + 0.5))
-            max_bz = int(math.floor(self.z + self.radius + 0.5))
-
-            highest_surface = -999.0
-            start_by = int(math.floor(self.y + 0.5))
-            end_by = int(math.floor(new_y - 0.2 + 0.5))
-
-            get_bid = chunk_store.get_block_id
-            for bx in range(min_bx, max_bx + 1):
-                for bz in range(min_bz, max_bz + 1):
-                    for by in range(start_by, end_by - 1, -1):
-                        if get_bid(bx, by, bz) != 0:
-                            surf = by + 0.5
-                            if surf > highest_surface:
-                                highest_surface = surf
-
-            if highest_surface > -990.0 and new_y <= highest_surface:
-                self.y = highest_surface
-                self.vy = 0.0
-                self.grounded = True
-                self.air_time = 0.0
-            else:
-                self.y = new_y
-                self.grounded = False
-                self.air_time += dt
-        else:
-            if self.is_colliding(self.x, new_y, self.z):
-                self.vy = 0.0
-            else:
-                self.y = new_y
-                self.grounded = False
-                self.air_time += dt
-
-    def update(self):
-        dt = min(time.dt, 0.05)
-        self._update_mouse_look()
-        self._update_horizontal_movement(dt)
-        self._update_vertical_physics(dt)
-
     def input(self, key):
+        if menu_controller.simulation_paused:
+            return
         if key == 'space' and self.grounded:
             self.vy = self.jump_impulse
             self.grounded = False
