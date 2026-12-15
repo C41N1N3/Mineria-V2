@@ -26,6 +26,8 @@ from mineria.world.coordinates import CHUNK_SIZE, get_chunk_coord
 from mineria.world.chunk_storage import ChunkStore, BLOCK_TO_ID, WorldView
 from mineria.world.noise import FastPerlin2D
 from mineria.world.generator import WorldGenerator
+from mineria.world.lifecycle import ChunkLifecycleManager
+from mineria.rendering.mesh_scheduler import ChunkMeshScheduler
 from mineria.physics.raycast import voxel_raycast, set_default_world
 from mineria.entities.combat import calculate_damage_mitigation, calculate_knockback
 from mineria.entities.attack import (
@@ -99,14 +101,22 @@ noise_base = FastPerlin2D(octaves=2, seed=seed_val)
 noise_detail = FastPerlin2D(octaves=4, seed=seed_val + 1)
 tree_noise = FastPerlin2D(octaves=2, seed=seed_val + 2)
 world_generator = WorldGenerator(seed=seed_val)
+chunk_lifecycle = ChunkLifecycleManager()
+mesh_scheduler = ChunkMeshScheduler(
+    chunk_lifecycle,
+    render_distance=RENDER_DISTANCE,
+    unload_radius=RENDER_DISTANCE + 2,
+)
 
 def set_block(x, y, z, block):
     chunk_store.set_block(x, y, z, block)
     dirty_chunks.add(get_chunk_coord(x, z))
+    mesh_scheduler.notify_block_modified(x, y, z)
 
 def del_block(x, y, z):
     chunk_store.del_block(x, y, z)
     dirty_chunks.add(get_chunk_coord(x, z))
+    mesh_scheduler.notify_block_modified(x, y, z)
 
 def get_terrain_height(x, z):
     return world_generator.get_height(x, z)
@@ -349,65 +359,47 @@ def update_frustum_culling(force=True):
 
     _rendered_chunk_count = rendered
 
+def _mesh_chunk_cb(cx, cz):
+    coord = (cx, cz)
+    if coord not in chunks:
+        chunks[coord] = Chunk(cx, cz)
+    chunks[coord].build_mesh()
+
+def _unload_chunk_cb(cx, cz):
+    coord = (cx, cz)
+    c = chunks.pop(coord, None)
+    if c is not None:
+        destroy(c.entity)
+    if hasattr(chunk_store, 'pop_column'):
+        chunk_store.pop_column(cx, cz)
+    generated_chunks.discard(coord)
+
 def update_active_chunks():
-    """
-    Zero-Rebuild Chunk Manager:
-    When crossing chunk borders, existing chunks in memory are NEVER rebuilt (saving 2+ seconds).
-    Newly discovered horizon chunks are pushed to a background streaming queue (0ms hitch).
-    """
+    """Update the active chunk window via ChunkMeshScheduler and refresh frustum culling."""
     global player_chunk
     curr_cx, curr_cz = get_chunk_coord(player.x, player.z) if player is not None else (0, 0)
     player_chunk = (curr_cx, curr_cz)
-    
-    newly_needed = []
-    
-    for dz in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
-        for dx in range(-RENDER_DISTANCE, RENDER_DISTANCE + 1):
-            coord = (curr_cx + dx, curr_cz + dz)
-            if coord not in chunks:
-                chunks[coord] = Chunk(coord[0], coord[1])
-                newly_needed.append(coord)
-            elif not chunks[coord].has_mesh:
-                newly_needed.append(coord)
-            
-    # Sort newly needed chunks by distance from player (closest first)
-    newly_needed.sort(key=lambda c: (c[0] - curr_cx)**2 + (c[1] - curr_cz)**2)
-    for coord in newly_needed:
-        if coord not in queued_chunk_set:
-            queued_chunk_set.add(coord)
-            chunk_build_queue.append(coord)
-                
+    mesh_scheduler.update_window(curr_cx, curr_cz)
     update_frustum_culling(force=True)
 
-chunk_stream_cooldown = 0
-
 def process_chunk_queue(max_per_frame=1):
-    """Time-sliced chunk builder: smoothly paces chunk generation across frames to ensure smooth 60 FPS."""
-    global chunk_build_queue, queued_chunk_set, chunk_stream_cooldown, _last_cull_state
-    if not chunk_build_queue or player is None:
+    """Time-sliced chunk builder via ChunkMeshScheduler (budgeted gen, mesh, and eviction)."""
+    global _last_cull_state
+    if player is None:
         return
-        
-    chunk_stream_cooldown += 1
-    if chunk_stream_cooldown % 2 != 0:
-        return
-        
     curr_cx, curr_cz = player_chunk
-    chunk_build_queue.sort(key=lambda c: (c[0] - curr_cx)**2 + (c[1] - curr_cz)**2)
-    
-    built = 0
-    while chunk_build_queue and built < max_per_frame:
-        coord = chunk_build_queue.pop(0)
-        queued_chunk_set.discard(coord)
-        
-        # Discard if chunk drifted outside render distance
-        if max(abs(coord[0] - curr_cx), abs(coord[1] - curr_cz)) > RENDER_DISTANCE + 1:
-            continue
-            
-        generate_chunk_data(coord[0], coord[1])
-        if coord in chunks and not chunks[coord].has_mesh:
-            chunks[coord].build_mesh()
-            built += 1
-    if built > 0:
+    stats = mesh_scheduler.step(
+        curr_cx,
+        curr_cz,
+        generate_fn=lambda cx, cz: generate_chunk_data(cx, cz),
+        mesh_fn=_mesh_chunk_cb,
+        unload_fn=_unload_chunk_cb,
+        budget_ms=4.0,
+        max_gen=max_per_frame,
+        max_mesh=max(2, max_per_frame * 2),
+        max_evict=2,
+    )
+    if stats.meshed > 0 or stats.evicted > 0:
         _last_cull_state = None
 
 # ---------------------------------------------------------
