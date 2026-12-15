@@ -27,6 +27,8 @@ from mineria.world.chunk_storage import ChunkStore, BLOCK_TO_ID, WorldView
 from mineria.world.noise import FastPerlin2D
 from mineria.world.generator import WorldGenerator
 from mineria.world.lifecycle import ChunkLifecycleManager
+from mineria.world.time_cycle import DayNightCycle
+from mineria.entities.spawner import SpawnDirector
 from mineria.rendering.mesh_scheduler import ChunkMeshScheduler
 from mineria.physics.raycast import voxel_raycast, set_default_world
 from mineria.entities.combat import calculate_damage_mitigation, calculate_knockback
@@ -949,37 +951,28 @@ sky_box = None
 _last_sky_rgb = None
 _last_time_hud_text = ""
 
+day_cycle = DayNightCycle(time_of_day=0.25)
+spawn_director = SpawnDirector(max_active_mobs=12)
+
 def update_day_night():
     global time_of_day, _last_sky_rgb, _last_time_hud_text
     dt = min(time.dt, 0.05)
-    time_of_day = (time_of_day + dt * day_cycle_speed) % 1.0
-    
-    if 0.15 <= time_of_day < 0.45:
-        sky_rgb = (135, 206, 235)
-        period_name = "DAY"
-    elif 0.45 <= time_of_day < 0.55:
-        t = (time_of_day - 0.45) / 0.1
-        sky_rgb = (int(135 + t * 95), int(206 - t * 116), int(235 - t * 175))
-        period_name = "SUNSET"
-    elif 0.55 <= time_of_day < 0.85:
-        sky_rgb = (18, 22, 42)
-        period_name = "NIGHT"
-    else:
-        t = (time_of_day - 0.85) / 0.3 if time_of_day >= 0.85 else (time_of_day + 0.15) / 0.3
-        sky_rgb = (int(18 + t * 117), int(22 + t * 184), int(42 + t * 193))
-        period_name = "DAWN"
-        
-    if sky_rgb != _last_sky_rgb:
-        _last_sky_rgb = sky_rgb
-        current_sky = rgb255(*sky_rgb)
+    if abs(day_cycle.time_of_day - time_of_day) > 1e-4:
+        day_cycle.time_of_day = time_of_day
+    snap = day_cycle.advance(dt)
+    time_of_day = snap.time_of_day
+
+    if snap.sky_rgb != _last_sky_rgb:
+        _last_sky_rgb = snap.sky_rgb
+        current_sky = rgb255(*snap.sky_rgb)
         sky_box.color = current_sky
         scene.fog_color = current_sky
         window.color = current_sky
 
-    new_time_text = f"Time: {period_name} ({int(time_of_day * 24):02d}:00)"
-    if new_time_text != _last_time_hud_text:
-        _last_time_hud_text = new_time_text
-        time_hud.text = new_time_text
+    hud_vm.update_time_label(snap.hud_label)
+    if snap.hud_label != _last_time_hud_text:
+        _last_time_hud_text = snap.hud_label
+        time_hud.text = snap.hud_label
 
 spawn_cooldown = 2.0
 
