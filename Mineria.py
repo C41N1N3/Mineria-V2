@@ -1429,6 +1429,8 @@ def render_particles():
     if particle_entity is None:
         particle_entity = Entity(model=pmesh, double_sided=True)
         particle_entity.set_transparency(True)
+        particle_entity.setBin("transparent", 1)
+        particle_entity.setDepthWrite(False)
     else:
         particle_entity.model = pmesh
         particle_entity.enabled = True
