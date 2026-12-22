@@ -30,7 +30,7 @@ from mineria.world.lifecycle import ChunkLifecycleManager
 from mineria.world.time_cycle import DayNightCycle
 from mineria.entities.spawner import SpawnDirector
 from mineria.entities.boss import BossEncounterManager
-from mineria.rendering.mesh_scheduler import ChunkMeshScheduler
+from mineria.rendering.mesh_scheduler import ChunkMeshScheduler, MeshPriority
 from mineria.physics import is_aabb_colliding, should_mob_jump_obstacle, step_voxel_body
 from mineria.physics.raycast import voxel_raycast, set_default_world
 from mineria.entities.combat import calculate_damage_mitigation, calculate_knockback
@@ -162,13 +162,11 @@ def get_terrain_height(x, z):
 
 def generate_chunk_data(cx, cz):
     if (cx, cz) in generated_chunks:
-        return
+        return ()
     generated_chunks.add((cx, cz))
     touched_neighbors = world_generator.generate_chunk(cx, cz, chunk_store)
     light_engine.initialize_chunk(cx, cz)
-    for nc in touched_neighbors:
-        if nc in chunks and chunks[nc].has_mesh:
-            chunks[nc].build_mesh()
+    return touched_neighbors
 
 
 def upload_fluid_chunk(cx, cz):
@@ -231,7 +229,7 @@ class Chunk:
             self.cz,
             chunk_store,
             light_engine=light_engine,
-            sky_ambient=game_session.effective_sky_ambient(),
+            sky_ambient=1.0,
         )
         if not packed.is_empty:
             new_mesh = Mesh(
@@ -465,6 +463,7 @@ def _unload_chunk_cb(cx, cz):
         destroy(fc)
     if hasattr(chunk_store, 'pop_column'):
         chunk_store.pop_column(cx, cz)
+    light_engine.pop_column(cx, cz)
     generated_chunks.discard(coord)
 
 def update_active_chunks():
@@ -475,7 +474,7 @@ def update_active_chunks():
     mesh_scheduler.update_window(curr_cx, curr_cz)
     update_frustum_culling(force=True)
 
-def process_chunk_queue(max_per_frame=1):
+def process_chunk_queue(max_per_frame=2):
     """Time-sliced chunk builder via ChunkMeshScheduler (budgeted gen, mesh, and eviction)."""
     global _last_cull_state
     if player is None:
@@ -487,10 +486,10 @@ def process_chunk_queue(max_per_frame=1):
         generate_fn=lambda cx, cz: generate_chunk_data(cx, cz),
         mesh_fn=_mesh_chunk_cb,
         unload_fn=_unload_chunk_cb,
-        budget_ms=game_config.mesh_budget_ms,
+        budget_ms=max(game_config.mesh_budget_ms, 6.0),
         max_gen=max_per_frame,
-        max_mesh=max(2, max_per_frame * 2),
-        max_evict=2,
+        max_mesh=max(2, max_per_frame + 1),
+        max_evict=4,
     )
     if stats.meshed > 0 or stats.evicted > 0:
         _last_cull_state = None
@@ -1153,6 +1152,7 @@ class VoxelPlayerController(Entity):
         camera.clip_plane_far = 160
         
         mouse.locked = True
+        self._mouse_skip_frames = 3
         self.mouse_sensitivity = Vec2(40, 40)
         
         self.vy = 0.0
@@ -1171,9 +1171,16 @@ class VoxelPlayerController(Entity):
         return is_aabb_colliding(chunk_store, px, py, pz, self.radius, self.height)
 
     def _update_mouse_look(self):
-        self.rotation_y += mouse.velocity[0] * self.mouse_sensitivity[1]
+        if not mouse.locked:
+            return
+        if self._mouse_skip_frames > 0:
+            self._mouse_skip_frames -= 1
+            return
+        vx = clamp(mouse.velocity[0], -0.20, 0.20)
+        vy = clamp(mouse.velocity[1], -0.20, 0.20)
+        self.rotation_y += vx * self.mouse_sensitivity[1]
         self.camera_pivot.rotation_x = clamp(
-            self.camera_pivot.rotation_x - mouse.velocity[1] * self.mouse_sensitivity[0],
+            self.camera_pivot.rotation_x - vy * self.mouse_sensitivity[0],
             -89, 89
         )
 
@@ -1411,8 +1418,13 @@ def _refresh_settings_labels():
 
 def _render_menu_overlay(menu_snap):
     """Sync Ursina menu panels and mouse lock from a MenuSnapshot."""
+    was_locked = bool(mouse.locked)
     mouse.locked = menu_snap.mouse_locked
     mouse.visible = not menu_snap.mouse_locked
+    if menu_snap.mouse_locked and not was_locked:
+        mouse.position = Vec2(0, 0)
+        if player is not None:
+            player._mouse_skip_frames = 3
     screen = menu_snap.screen
     show_any = screen in (MenuScreen.TITLE, MenuScreen.PAUSE, MenuScreen.SETTINGS, MenuScreen.INVENTORY)
     if _menu_backdrop is not None:
@@ -1842,18 +1854,18 @@ def update():
 
         with frame_profiler.stage("lighting"):
             if light_engine.pending_updates > 0:
-                _, lit_chunks = light_engine.step(max_nodes=1024)
+                _, lit_chunks = light_engine.step(max_nodes=256)
                 for coord in lit_chunks:
-                    mesh_scheduler.enqueue_mesh(coord)
+                    if coord in chunks and chunks[coord].has_mesh:
+                        mesh_scheduler.enqueue_mesh(coord, priority=MeshPriority.STREAM)
 
         with frame_profiler.stage("chunks"):
             curr_cx, curr_cz = get_chunk_coord(player.x, player.z)
             if (curr_cx, curr_cz) != (last_cx, last_cz):
                 last_cx, last_cz = curr_cx, curr_cz
                 update_active_chunks()
-            else:
-                process_chunk_queue(max_per_frame=1)
-                update_frustum_culling(force=False)
+            process_chunk_queue(max_per_frame=2)
+            update_frustum_culling(force=False)
 
         with frame_profiler.stage("fluids"):
             _, fluid_dirty = fluid_engine.step(dt, max_updates=128)
@@ -2192,8 +2204,8 @@ def _init_hud_and_atmosphere() -> None:
     )
 
     Text(parent=_hud_root, text="Terraria Health:", position=window.top_right + Vec2(-0.34, -0.025), scale=1.0, color=color.white)
-    Text(parent=_hud_root, text="1-9: Select Block | Left Click: Attack / Mine | Right Click: Place", position=window.bottom_left + Vec2(0.04, 0.045), scale=0.9, color=color.light_gray)
-    Text(parent=_hud_root, text="ESC / P: Pause Menu | F3: Profiler | F5: Save", position=window.bottom_left + Vec2(0.04, 0.082), scale=0.85, color=color.white)
+    Text(parent=_hud_root, text="WASD: Move | Shift: Sprint | Ctrl: Sneak | 1-9: Hotbar | LMB: Mine/Hit | RMB: Place", position=window.bottom_left + Vec2(0.04, 0.045), scale=0.85, color=color.light_gray)
+    Text(parent=_hud_root, text="E: Inventory & Craft | C: Quick Craft | ESC / P: Pause | F3: FPS | F5: Save", position=window.bottom_left + Vec2(0.04, 0.082), scale=0.85, color=color.white)
     _init_menu_ui()
 
 
@@ -2253,6 +2265,15 @@ def unload_world() -> None:
         chunk_store.columns.clear()
     generated_chunks.clear()
     dirty_chunks.clear()
+    light_engine.columns.clear()
+    for q_name in ("_sky_add", "_sky_rem", "_block_add", "_block_rem"):
+        if hasattr(light_engine, q_name):
+            getattr(light_engine, q_name).clear()
+    for q_name in ("_gen_queue", "_mesh_priorities", "_evict_queue", "_evict_set"):
+        if hasattr(mesh_scheduler, q_name):
+            getattr(mesh_scheduler, q_name).clear()
+    if hasattr(chunk_lifecycle, "_records"):
+        chunk_lifecycle._records.clear()
 
 
 def load_saved_world_into_store():

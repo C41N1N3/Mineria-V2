@@ -893,6 +893,12 @@ def _greedy_merge_2d(mask: Any, width: int, height: int) -> List[Tuple[int, int,
     return rects
 
 
+_BYTE_TO_LIGHT_LEVEL = tuple(max(b >> 4, b & 0x0F) for b in range(256))
+_LIGHT_LEVEL_BRIGHTNESS = tuple(
+    round(max(0.18, 0.12 + 0.88 * ((lvl / 15.0) ** 1.35)), 4) for lvl in range(16)
+)
+
+
 def build_chunk_mesh_greedy(
     cx: int,
     cz: int,
@@ -904,9 +910,37 @@ def build_chunk_mesh_greedy(
     """
     2D-mask greedy chunk mesher backed by compact 16x64x16 bytearray ChunkColumns.
     Emits merged quads into an interleaved p3f,c4f,t3f buffer for Texture2DArray tiling.
-    Optionally modulates directional face vertex colors via ``light_engine``.
+    Optionally modulates directional face vertex colors via ``light_engine``
+    using a direct LightColumn bytearray fast path with a precomputed LUT.
     """
-    sample_light = light_engine.sample_face_brightness if light_engine is not None else None
+    use_light = light_engine is not None
+    l_cols = getattr(light_engine, "columns", None) if use_light else None
+    sample_light = (
+        light_engine.sample_face_brightness
+        if (use_light and l_cols is None)
+        else None
+    )
+    byte_to_q: Optional[Tuple[int, ...]] = None
+    l_data = xm_l = xp_l = zm_l = zp_l = None
+    if l_cols is not None:
+        lc = l_cols.get((cx, cz))
+        l_data = lc.data if lc is not None else None
+        xm_lc = l_cols.get((cx - 1, cz))
+        xp_lc = l_cols.get((cx + 1, cz))
+        zm_lc = l_cols.get((cx, cz - 1))
+        zp_lc = l_cols.get((cx, cz + 1))
+        xm_l = xm_lc.data if xm_lc is not None else None
+        xp_l = xp_lc.data if xp_lc is not None else None
+        zm_l = zm_lc.data if zm_lc is not None else None
+        zp_l = zp_lc.data if zp_lc is not None else None
+        if abs(sky_ambient - 1.0) < 1e-4:
+            byte_to_q = _BYTE_TO_LIGHT_LEVEL
+        else:
+            sa = max(0.0, min(1.0, float(sky_ambient)))
+            byte_to_q = tuple(
+                min(15, max(0, int(round(max((b >> 4) * sa, b & 0x0F)))))
+                for b in range(256)
+            )
     col = chunk_store.get_column(cx, cz)
     if col is None or (col.non_empty_count == 0 and not col.overflow):
         return PackedChunkMesh(
@@ -945,10 +979,13 @@ def build_chunk_mesh_greedy(
     min_y_idx = max(0, col.min_y_idx)
     max_y_idx = min(CHUNK_HEIGHT - 1, col.max_y_idx)
     y_span = max_y_idx - min_y_idx + 1
+    br_lut = _LIGHT_LEVEL_BRIGHTNESS
+    fast_light = byte_to_q is not None
+    sky_default_q = 15 if abs(sky_ambient - 1.0) < 1e-4 else min(15, max(0, int(round(15.0 * max(0.0, min(1.0, float(sky_ambient)))))))
 
     # 1. Top (+Y) and Bottom (-Y) slices
-    mask_top: Any = [0] * 256 if sample_light is not None else bytearray(256)
-    mask_bot: Any = [0] * 256 if sample_light is not None else bytearray(256)
+    mask_top: Any = [0] * 256 if use_light else bytearray(256)
+    mask_bot: Any = [0] * 256 if use_light else bytearray(256)
     for y_idx in range(min_y_idx, max_y_idx + 1):
         y_off = y_idx << 8
         if b_count(b'\x00', y_off, y_off + 256) == 256:
@@ -972,14 +1009,20 @@ def build_chunk_mesh_greedy(
                     continue
                 wx = wx_base + lx
                 if (col_overflow is None or (wx, CHUNK_MAX_Y, wz) not in col_overflow) if check_top_ov else (blocks[idx + 256] == 0):
-                    if sample_light is not None:
+                    if fast_light:
+                        q = sky_default_q if (check_top_ov or l_data is None) else byte_to_q[l_data[idx + 256]]
+                        mask_top[row_off | lx] = (b_id << 4) | q
+                    elif sample_light is not None:
                         q = min(15, max(0, int(round(sample_light(wx, wy, wz, (0, 1, 0), sky_ambient=sky_ambient) * 15.0))))
                         mask_top[row_off | lx] = (b_id << 4) | q
                     else:
                         mask_top[row_off | lx] = b_id
                     any_top = True
                 if (col_overflow is None or (wx, CHUNK_MIN_Y - 1, wz) not in col_overflow) if check_bot_ov else (blocks[idx - 256] == 0):
-                    if sample_light is not None:
+                    if fast_light:
+                        q = 0 if check_bot_ov else (sky_default_q if l_data is None else byte_to_q[l_data[idx - 256]])
+                        mask_bot[row_off | lx] = (b_id << 4) | q
+                    elif sample_light is not None:
                         q = min(15, max(0, int(round(sample_light(wx, wy, wz, (0, -1, 0), sky_ambient=sky_ambient) * 15.0))))
                         mask_bot[row_off | lx] = (b_id << 4) | q
                     else:
@@ -988,9 +1031,9 @@ def build_chunk_mesh_greedy(
 
         if any_top:
             for u, v, w, h, key in _greedy_merge_2d(mask_top, 16, 16):
-                if sample_light is not None:
+                if use_light:
                     b_id = key >> 4
-                    br = max(0.18, (key & 0xF) / 15.0)
+                    br = br_lut[key & 0xF]
                     cr, cg, cb = _CT_R * br, _CT_G * br, _CT_B * br
                 else:
                     b_id = key
@@ -1012,9 +1055,9 @@ def build_chunk_mesh_greedy(
 
         if any_bot:
             for u, v, w, h, key in _greedy_merge_2d(mask_bot, 16, 16):
-                if sample_light is not None:
+                if use_light:
                     b_id = key >> 4
-                    br = max(0.18, (key & 0xF) / 15.0)
+                    br = br_lut[key & 0xF]
                     cr, cg, cb = _CB_R * br, _CB_G * br, _CB_B * br
                 else:
                     b_id = key
@@ -1036,8 +1079,8 @@ def build_chunk_mesh_greedy(
 
     # 2. Left (-X) and Right (+X) slices (width=16 along Z, height=y_span along Y)
     mask_x_size = 16 * y_span
-    mask_left: Any = [0] * mask_x_size if sample_light is not None else bytearray(mask_x_size)
-    mask_right: Any = [0] * mask_x_size if sample_light is not None else bytearray(mask_x_size)
+    mask_left: Any = [0] * mask_x_size if use_light else bytearray(mask_x_size)
+    mask_right: Any = [0] * mask_x_size if use_light else bytearray(mask_x_size)
     for lx in range(16):
         wx = wx_base + lx
         x0 = wx - 0.5
@@ -1055,14 +1098,26 @@ def build_chunk_mesh_greedy(
                 if not b_id:
                     continue
                 if (blocks[idx - 1] == 0) if lx > 0 else (xm_b is None or xm_b[idx + 15] == 0):
-                    if sample_light is not None:
+                    if fast_light:
+                        if lx > 0:
+                            q = sky_default_q if l_data is None else byte_to_q[l_data[idx - 1]]
+                        else:
+                            q = sky_default_q if xm_l is None else byte_to_q[xm_l[idx + 15]]
+                        mask_left[row_off | lz] = (b_id << 4) | q
+                    elif sample_light is not None:
                         q = min(15, max(0, int(round(sample_light(wx, wy, wz_base + lz, (-1, 0, 0), sky_ambient=sky_ambient) * 15.0))))
                         mask_left[row_off | lz] = (b_id << 4) | q
                     else:
                         mask_left[row_off | lz] = b_id
                     any_left = True
                 if (blocks[idx + 1] == 0) if lx < 15 else (xp_b is None or xp_b[idx - 15] == 0):
-                    if sample_light is not None:
+                    if fast_light:
+                        if lx < 15:
+                            q = sky_default_q if l_data is None else byte_to_q[l_data[idx + 1]]
+                        else:
+                            q = sky_default_q if xp_l is None else byte_to_q[xp_l[idx - 15]]
+                        mask_right[row_off | lz] = (b_id << 4) | q
+                    elif sample_light is not None:
                         q = min(15, max(0, int(round(sample_light(wx, wy, wz_base + lz, (1, 0, 0), sky_ambient=sky_ambient) * 15.0))))
                         mask_right[row_off | lz] = (b_id << 4) | q
                     else:
@@ -1071,9 +1126,9 @@ def build_chunk_mesh_greedy(
 
         if any_left:
             for u, v, w, h, key in _greedy_merge_2d(mask_left, 16, y_span):
-                if sample_light is not None:
+                if use_light:
                     b_id = key >> 4
-                    br = max(0.18, (key & 0xF) / 15.0)
+                    br = br_lut[key & 0xF]
                     cr, cg, cb = _CX_R * br, _CX_G * br, _CX_B * br
                 else:
                     b_id = key
@@ -1095,9 +1150,9 @@ def build_chunk_mesh_greedy(
 
         if any_right:
             for u, v, w, h, key in _greedy_merge_2d(mask_right, 16, y_span):
-                if sample_light is not None:
+                if use_light:
                     b_id = key >> 4
-                    br = max(0.18, (key & 0xF) / 15.0)
+                    br = br_lut[key & 0xF]
                     cr, cg, cb = _CX_R * br, _CX_G * br, _CX_B * br
                 else:
                     b_id = key
@@ -1118,8 +1173,8 @@ def build_chunk_mesh_greedy(
                 visible_faces += 1
 
     # 3. Front (+Z) and Back (-Z) slices (width=16 along X, height=y_span along Y)
-    mask_front: Any = [0] * mask_x_size if sample_light is not None else bytearray(mask_x_size)
-    mask_back: Any = [0] * mask_x_size if sample_light is not None else bytearray(mask_x_size)
+    mask_front: Any = [0] * mask_x_size if use_light else bytearray(mask_x_size)
+    mask_back: Any = [0] * mask_x_size if use_light else bytearray(mask_x_size)
     for lz in range(16):
         wz = wz_base + lz
         z0 = wz - 0.5
@@ -1137,14 +1192,26 @@ def build_chunk_mesh_greedy(
                 if not b_id:
                     continue
                 if (blocks[idx + 16] == 0) if lz < 15 else (zp_b is None or zp_b[idx - 240] == 0):
-                    if sample_light is not None:
+                    if fast_light:
+                        if lz < 15:
+                            q = sky_default_q if l_data is None else byte_to_q[l_data[idx + 16]]
+                        else:
+                            q = sky_default_q if zp_l is None else byte_to_q[zp_l[idx - 240]]
+                        mask_front[row_off | lx] = (b_id << 4) | q
+                    elif sample_light is not None:
                         q = min(15, max(0, int(round(sample_light(wx_base + lx, wy, wz, (0, 0, 1), sky_ambient=sky_ambient) * 15.0))))
                         mask_front[row_off | lx] = (b_id << 4) | q
                     else:
                         mask_front[row_off | lx] = b_id
                     any_front = True
                 if (blocks[idx - 16] == 0) if lz > 0 else (zm_b is None or zm_b[idx + 240] == 0):
-                    if sample_light is not None:
+                    if fast_light:
+                        if lz > 0:
+                            q = sky_default_q if l_data is None else byte_to_q[l_data[idx - 16]]
+                        else:
+                            q = sky_default_q if zm_l is None else byte_to_q[zm_l[idx + 240]]
+                        mask_back[row_off | lx] = (b_id << 4) | q
+                    elif sample_light is not None:
                         q = min(15, max(0, int(round(sample_light(wx_base + lx, wy, wz, (0, 0, -1), sky_ambient=sky_ambient) * 15.0))))
                         mask_back[row_off | lx] = (b_id << 4) | q
                     else:
@@ -1153,9 +1220,9 @@ def build_chunk_mesh_greedy(
 
         if any_front:
             for u, v, w, h, key in _greedy_merge_2d(mask_front, 16, y_span):
-                if sample_light is not None:
+                if use_light:
                     b_id = key >> 4
-                    br = max(0.18, (key & 0xF) / 15.0)
+                    br = br_lut[key & 0xF]
                     cr, cg, cb = _CZ_R * br, _CZ_G * br, _CZ_B * br
                 else:
                     b_id = key
@@ -1177,9 +1244,9 @@ def build_chunk_mesh_greedy(
 
         if any_back:
             for u, v, w, h, key in _greedy_merge_2d(mask_back, 16, y_span):
-                if sample_light is not None:
+                if use_light:
                     b_id = key >> 4
-                    br = max(0.18, (key & 0xF) / 15.0)
+                    br = br_lut[key & 0xF]
                     cr, cg, cb = _CZ_R * br, _CZ_G * br, _CZ_B * br
                 else:
                     b_id = key
