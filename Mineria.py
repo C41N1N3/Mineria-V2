@@ -1369,6 +1369,7 @@ perf_hud = None
 pause_overlay = None
 particle_entity = None
 _menu_backdrop = None
+_hud_root = None
 _title_panel = None
 _pause_panel = None
 _settings_panel = None
@@ -1430,6 +1431,8 @@ def _render_menu_overlay(menu_snap):
             _refresh_inventory_panel(hud_vm.sync(force=True))
     if pause_overlay is not None:
         pause_overlay.enabled = False
+    if _hud_root is not None:
+        _hud_root.enabled = (screen in (MenuScreen.IN_GAME, MenuScreen.INVENTORY, MenuScreen.PAUSE))
     if held_item is not None:
         held_item.enabled = menu_snap.mouse_locked and player is not None
     if player is not None and getattr(player, "cursor", None) is not None:
@@ -1673,7 +1676,7 @@ def _init_menu_ui():
             on_click=lambda i=idx: _on_inv_slot_click(i),
         )
         if btn.text_entity is not None:
-            btn.text_entity.scale *= 0.55
+            btn.text_entity.scale *= 0.48
         _inv_slot_buttons.append(btn)
 
     def _on_craft_btn(c_idx):
@@ -2113,7 +2116,7 @@ def input(key):
 
 def _init_hud_and_atmosphere() -> None:
     """Create skybox, lighting, HUD overlays, health hearts, and held item viewmodel."""
-    global hurt_vignette, sky_box, held_item, hud_text, coord_text, time_hud, perf_hud, pause_overlay
+    global hurt_vignette, sky_box, held_item, hud_text, coord_text, time_hud, perf_hud, pause_overlay, _hud_root
     global block_outline, block_crack, mine_bar_bg, mine_bar_fg
     global boss_entity, boss_bar_bg, boss_bar_fg, boss_bar_text
     global _last_sky_rgb, _last_time_hud_text, _last_coord_text, _last_shader_ambient
@@ -2136,10 +2139,12 @@ def _init_hud_and_atmosphere() -> None:
 
     hurt_vignette = Entity(parent=camera.ui, model='quad', color=color.clear, scale=(2, 2), enabled=False)
 
+    _hud_root = Entity(parent=camera.ui, enabled=True)
+
     hearts_fg.clear()
     for i in range(5):
-        h_pos = window.top_right + Vec2(-0.32 + i * 0.045, -0.07)
-        h_bg = Entity(parent=camera.ui, model='quad', color=color.black90, scale=(0.036, 0.036), position=h_pos)
+        h_pos = window.top_right + Vec2(-0.32 + i * 0.045, -0.085)
+        h_bg = Entity(parent=_hud_root, model='quad', color=color.black90, scale=(0.036, 0.036), position=h_pos)
         h_fg = Entity(parent=h_bg, model='quad', color=color.red, scale=(0.82, 0.82), z=-0.01)
         Entity(parent=h_fg, model='quad', color=color.white, scale=(0.28, 0.28), position=(-0.24, 0.24, -0.01))
         hearts_fg.append(h_fg)
@@ -2166,11 +2171,12 @@ def _init_hud_and_atmosphere() -> None:
     window.title = "Mineria: Minecraft World + Terraria Entities"
     window.borderless = False
 
-    Text(text="MINERIA", position=window.top_left + Vec2(0.04, -0.04), scale=1.8, color=color.white)
-    hud_text = Text(text="", position=window.top_left + Vec2(0.04, -0.09), scale=1.2, color=color.yellow)
-    coord_text = Text(text="", position=window.top_left + Vec2(0.04, -0.14), scale=1.0, color=color.azure)
-    time_hud = Text(text="", position=window.top_left + Vec2(0.04, -0.19), scale=1.0, color=color.light_gray)
+    Text(parent=_hud_root, text="MINERIA", position=window.top_left + Vec2(0.04, -0.04), scale=1.8, color=color.white)
+    hud_text = Text(parent=_hud_root, text="", position=window.top_left + Vec2(0.04, -0.09), scale=1.2, color=color.yellow)
+    coord_text = Text(parent=_hud_root, text="", position=window.top_left + Vec2(0.04, -0.14), scale=1.0, color=color.azure)
+    time_hud = Text(parent=_hud_root, text="", position=window.top_left + Vec2(0.04, -0.19), scale=1.0, color=color.light_gray)
     perf_hud = Text(
+        parent=_hud_root,
         text="",
         position=window.top_left + Vec2(0.04, -0.24),
         scale=0.85,
@@ -2185,9 +2191,9 @@ def _init_hud_and_atmosphere() -> None:
         enabled=False,
     )
 
-    Text(text="Terraria Health:", position=window.top_right + Vec2(-0.32, -0.035), scale=1.0, color=color.white)
-    Text(text="1-9: Select Block | Left Click: Attack / Mine | Right Click: Place", position=window.bottom_left + Vec2(0.04, 0.04), scale=0.9, color=color.light_gray)
-    Text(text="ESC / P: Pause Menu | F3: Profiler | F5: Save", position=window.bottom_left + Vec2(0.04, 0.08), scale=0.8, color=color.dark_gray)
+    Text(parent=_hud_root, text="Terraria Health:", position=window.top_right + Vec2(-0.34, -0.025), scale=1.0, color=color.white)
+    Text(parent=_hud_root, text="1-9: Select Block | Left Click: Attack / Mine | Right Click: Place", position=window.bottom_left + Vec2(0.04, 0.045), scale=0.9, color=color.light_gray)
+    Text(parent=_hud_root, text="ESC / P: Pause Menu | F3: Profiler | F5: Save", position=window.bottom_left + Vec2(0.04, 0.082), scale=0.85, color=color.white)
     _init_menu_ui()
 
 

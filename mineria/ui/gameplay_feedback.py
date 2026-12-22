@@ -201,7 +201,7 @@ def build_inventory_panel_rows(
         if slot.item_id is None or slot.count <= 0:
             label = f"{slot.index + 1}" if slot.index < 9 else ""
         else:
-            short_name = slot.display_name[:10]
+            short_name = slot.display_name[:12]
             label = f"{short_name}\nx{slot.count}" if slot.count > 1 else short_name
         cells.append(
             InventoryCellView(
