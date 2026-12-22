@@ -2053,10 +2053,11 @@ def input(key):
         hit_mob = find_melee_target(camera.world_position, camera.forward, mob_reach, active_mobs)
 
         if hit_mob:
+            mob_pos = (hit_mob.x, hit_mob.y, hit_mob.z)
             kb_dir = (camera.forward.x, camera.forward.y, camera.forward.z)
             result = resolve_weapon_attack(weapon, hit_mob.defense, kb_dir, hit_mob.knockback_resist)
             hit_mob.take_damage(result.damage, camera.forward)
-            audio_bus.emit("combat.hit", position=(hit_mob.x, hit_mob.y, hit_mob.z))
+            audio_bus.emit("combat.hit", position=mob_pos)
             return
 
         if boss_manager.active_boss is not None and boss_entity is not None and boss_entity.enabled:
