@@ -4,6 +4,12 @@ Governed by MINERIA_MASTER_DEVELOPMENT_PROMPT_LOSSLESS.md (REG-005, CRAFT-001..C
 """
 
 from mineria.crafting.engine import CraftResult, CraftingEngine
+from mineria.crafting.grid import (
+    CraftingGridSession,
+    RecipeBookEntry,
+    SHAPED_PATTERNS,
+    build_recipe_book,
+)
 from mineria.crafting.recipes import (
     CraftingStation,
     Ingredient,
@@ -18,10 +24,14 @@ from mineria.crafting.recipes import (
 __all__ = [
     "CraftResult",
     "CraftingEngine",
+    "CraftingGridSession",
     "CraftingStation",
     "Ingredient",
     "RECIPE_REGISTRY",
     "Recipe",
+    "RecipeBookEntry",
+    "SHAPED_PATTERNS",
+    "build_recipe_book",
     "get_recipe",
     "list_recipes",
     "register_recipe",

@@ -65,7 +65,12 @@ from mineria.persistence import (
     load_player_state,
     save_player_state,
 )
-from mineria.crafting import CraftingEngine, CraftingStation
+from mineria.crafting import (
+    CraftingEngine,
+    CraftingGridSession,
+    CraftingStation,
+    build_recipe_book,
+)
 from mineria.tools import MiningSession, resolve_mining_drop
 from mineria.loot import LootContext, mob_loot_table_id, roll_loot_table
 
@@ -1383,8 +1388,30 @@ _settings_panel = None
 _inventory_panel = None
 _settings_buttons = {}
 _inv_slot_buttons = []
+_inv_slot_labels = []
 _inv_craft_buttons = []
 _inv_craft_recipe_ids = []
+
+crafting_grid = CraftingGridSession(grid_size=2)
+_recipe_category = "all"
+_recipe_page = 0
+_inv_mode_label = None
+_inv_cursor_label = None
+_grid_section_label = None
+_grid_slot_buttons = []
+_grid_slot_labels = []
+_grid_output_btn = None
+_grid_output_label = None
+_recipe_row_buttons = []
+_recipe_row_titles = []
+_recipe_row_costs = []
+_recipe_row_craft_btns = []
+_recipe_row_craft_labels = []
+_recipe_row_ids = []
+_recipe_page_label = None
+_recipe_cat_buttons = {}
+_recipe_cat_labels = {}
+_was_inventory_open = False
 
 block_outline = None
 block_crack = None
@@ -1438,9 +1465,17 @@ def _render_menu_overlay(menu_snap):
         if screen == MenuScreen.SETTINGS:
             _refresh_settings_labels()
     if _inventory_panel is not None:
-        _inventory_panel.enabled = (screen == MenuScreen.INVENTORY)
-        if screen == MenuScreen.INVENTORY:
+        global _was_inventory_open
+        inv_open = (screen == MenuScreen.INVENTORY)
+        _inventory_panel.enabled = inv_open
+        if inv_open:
+            _was_inventory_open = True
+            hud_vm.set_inventory_open(True)
             _refresh_inventory_panel(hud_vm.sync(force=True))
+        elif _was_inventory_open:
+            _was_inventory_open = False
+            crafting_grid.clear_and_refund(player_inventory)
+            hud_vm.set_inventory_open(False)
     if pause_overlay is not None:
         pause_overlay.enabled = False
     if _hud_root is not None:
@@ -1653,87 +1688,510 @@ def _init_menu_ui():
     )
     _refresh_settings_labels()
 
-    # 4. Inventory & Crafting Panel (36 slots + 6 craftable buttons)
-    global _inventory_panel
+    # 4. Hybrid Inventory & Crafting Panel:
+    #    - Top-Left:  Terraria-style categorized, paginated Recipe Book with ingredient costs
+    #    - Top-Right: Minecraft-style 2x2 / 3x3 shaped crafting grid + Output preview slot
+    #    - Bottom:    36-slot Inventory (27 backpack + 9 highlighted hotbar)
+    #    NOTE: All dynamic labels use sibling Text entities (Button text="") so Ursina never
+    #    overwrites or stretches font scale when labels update.
+    global _inventory_panel, _inv_mode_label, _inv_cursor_label
+    global _grid_section_label, _grid_output_btn, _grid_output_label, _recipe_page_label
     _inv_slot_buttons.clear()
+    _inv_slot_labels.clear()
     _inv_craft_buttons.clear()
     _inv_craft_recipe_ids.clear()
+    _grid_slot_buttons.clear()
+    _grid_slot_labels.clear()
+    _recipe_row_buttons.clear()
+    _recipe_row_titles.clear()
+    _recipe_row_costs.clear()
+    _recipe_row_craft_btns.clear()
+    _recipe_row_craft_labels.clear()
+    _recipe_row_ids.clear()
+    _recipe_cat_buttons.clear()
+    _recipe_cat_labels.clear()
+
     _inventory_panel = Entity(parent=camera.ui, z=-1.0, enabled=False)
+
+    # Subtle framing backdrop card
+    Entity(
+        parent=_inventory_panel,
+        model='quad',
+        color=color.rgba(0.08, 0.10, 0.15, 0.88),
+        scale=(1.56, 0.96),
+        z=0.05,
+    )
+
     Text(
         parent=_inventory_panel,
-        text="INVENTORY & CRAFTING (E / ESC to Close)",
+        text="INVENTORY & CRAFTING",
         origin=(0, 0),
-        y=0.36,
-        scale=1.6,
+        position=Vec3(0, 0.435, -0.02),
+        scale=1.55,
+        color=color.white,
+    )
+    _inv_mode_label = Text(
+        parent=_inventory_panel,
+        text="2x2 Hand Mode  |  Craft a Crafting Table for 3x3 tools",
+        origin=(0, 0),
+        position=Vec3(0, 0.392, -0.02),
+        scale=0.80,
+        color=color.azure,
+    )
+    _inv_cursor_label = Text(
+        parent=_inventory_panel,
+        text="Click slot to move  |  Right-click splits / places 1  |  E / ESC to close",
+        origin=(0, 0),
+        position=Vec3(0, 0.355, -0.02),
+        scale=0.68,
+        color=color.light_gray,
+    )
+
+    # Panel dividers for visual clarity
+    Entity(
+        parent=_inventory_panel,
+        model='quad',
+        color=color.rgba(0.25, 0.32, 0.44, 0.55),
+        scale=(0.003, 0.38),
+        position=Vec3(0.02, 0.135, 0.01),
+    )
+    Entity(
+        parent=_inventory_panel,
+        model='quad',
+        color=color.rgba(0.25, 0.32, 0.44, 0.55),
+        scale=(1.44, 0.003),
+        position=Vec3(0.0, -0.088, 0.01),
+    )
+
+    # --- Top-Left: Terraria-Style Recipe Book ---
+    def _set_recipe_category(cat_key):
+        global _recipe_category, _recipe_page
+        _recipe_category = cat_key
+        _recipe_page = 0
+        _refresh_inventory_panel(hud_vm.sync(force=True))
+
+    cats = (
+        ("all", "All"),
+        ("tools", "Tools"),
+        ("weapons", "Weapons"),
+        ("materials", "Materials"),
+        ("blocks", "Blocks"),
+    )
+    for ci, (ckey, clabel) in enumerate(cats):
+        cx = -0.645 + ci * 0.136
+        cbtn = Button(
+            parent=_inventory_panel,
+            text="",
+            scale=(0.126, 0.042),
+            position=Vec3(cx, 0.305, 0),
+            color=rgb255(52, 62, 82),
+            on_click=lambda k=ckey: _set_recipe_category(k),
+        )
+        ctext = Text(
+            parent=_inventory_panel,
+            text=clabel,
+            origin=(0, 0),
+            position=Vec3(cx, 0.305, -0.02),
+            scale=0.66,
+            color=color.white,
+        )
+        _recipe_cat_buttons[ckey] = cbtn
+        _recipe_cat_labels[ckey] = ctext
+
+    def _on_recipe_row_click(r_idx):
+        if r_idx < len(_recipe_row_ids) and _recipe_row_ids[r_idx]:
+            rid = _recipe_row_ids[r_idx]
+            station = get_active_crafting_station()
+            target_size = 3 if station == CraftingStation.CRAFTING_TABLE else 2
+            crafting_grid.set_grid_size(target_size, player_inventory)
+            if crafting_grid.autofill_recipe(rid, player_inventory, station):
+                audio_bus.emit("ui.click")
+            _refresh_inventory_panel(hud_vm.sync(force=True))
+
+    def _on_recipe_quick_craft(r_idx):
+        if r_idx < len(_recipe_row_ids) and _recipe_row_ids[r_idx]:
+            craft_recipe(_recipe_row_ids[r_idx])
+            _refresh_inventory_panel(hud_vm.sync(force=True))
+
+    for r_idx in range(6):
+        ry = 0.245 - r_idx * 0.052
+        row_btn = Button(
+            parent=_inventory_panel,
+            text="",
+            scale=(0.545, 0.045),
+            position=Vec3(-0.435, ry, 0),
+            color=rgb255(44, 52, 68),
+            on_click=lambda i=r_idx: _on_recipe_row_click(i),
+        )
+        title_txt = Text(
+            parent=_inventory_panel,
+            text="",
+            origin=(-0.5, 0),
+            position=Vec3(-0.692, ry, -0.02),
+            scale=0.66,
+            color=color.white,
+        )
+        cost_txt = Text(
+            parent=_inventory_panel,
+            text="",
+            origin=(0.5, 0),
+            position=Vec3(-0.178, ry, -0.02),
+            scale=0.56,
+            color=color.light_gray,
+        )
+        qc_btn = Button(
+            parent=_inventory_panel,
+            text="",
+            scale=(0.105, 0.044),
+            position=Vec3(-0.095, ry, 0),
+            color=rgb255(46, 130, 86),
+            on_click=lambda i=r_idx: _on_recipe_quick_craft(i),
+        )
+        qc_txt = Text(
+            parent=_inventory_panel,
+            text="Craft",
+            origin=(0, 0),
+            position=Vec3(-0.095, ry, -0.02),
+            scale=0.64,
+            color=color.white,
+        )
+        _recipe_row_buttons.append(row_btn)
+        _recipe_row_titles.append(title_txt)
+        _recipe_row_costs.append(cost_txt)
+        _recipe_row_craft_btns.append(qc_btn)
+        _recipe_row_craft_labels.append(qc_txt)
+        _recipe_row_ids.append(None)
+
+    def _turn_recipe_page(delta):
+        global _recipe_page
+        _recipe_page = max(0, _recipe_page + delta)
+        _refresh_inventory_panel(hud_vm.sync(force=True))
+
+    Button(
+        parent=_inventory_panel, text="", scale=(0.11, 0.040),
+        position=Vec3(-0.56, -0.056, 0), color=rgb255(52, 62, 82),
+        on_click=lambda: _turn_recipe_page(-1),
+    )
+    Text(
+        parent=_inventory_panel, text="< Prev", origin=(0, 0),
+        position=Vec3(-0.56, -0.056, -0.02), scale=0.62, color=color.white,
+    )
+    _recipe_page_label = Text(
+        parent=_inventory_panel, text="Page 1 / 1", origin=(0, 0),
+        position=Vec3(-0.37, -0.056, -0.02), scale=0.64, color=color.light_gray,
+    )
+    Button(
+        parent=_inventory_panel, text="", scale=(0.11, 0.040),
+        position=Vec3(-0.18, -0.056, 0), color=rgb255(52, 62, 82),
+        on_click=lambda: _turn_recipe_page(1),
+    )
+    Text(
+        parent=_inventory_panel, text="Next >", origin=(0, 0),
+        position=Vec3(-0.18, -0.056, -0.02), scale=0.62, color=color.white,
+    )
+
+    # --- Top-Right: Minecraft-Style 2x2 / 3x3 Crafting Grid ---
+    _grid_section_label = Text(
+        parent=_inventory_panel,
+        text="CRAFTING GRID (2x2)",
+        origin=(0, 0),
+        position=Vec3(0.355, 0.305, -0.02),
+        scale=0.82,
         color=color.white,
     )
 
-    def _on_inv_slot_click(slot_idx):
-        hud_vm.click_slot(slot_idx)
+    def _on_grid_slot_click(g_row, g_col, right_click=False):
+        n = crafting_grid.grid_size
+        if g_row >= n or g_col >= n:
+            return
+        idx = g_row * n + g_col
+        new_cursor = crafting_grid.click_slot(idx, hud_vm._cursor_stack, right_click=right_click)
+        hud_vm._cursor_stack = new_cursor
+        _refresh_inventory_panel(hud_vm.sync(force=True))
+
+    for g_idx in range(9):
+        gr = g_idx // 3
+        gc = g_idx % 3
+        gx = 0.145 + gc * 0.095
+        gy = 0.225 - gr * 0.095
+        gbtn = Button(
+            parent=_inventory_panel,
+            text="",
+            scale=(0.086, 0.086),
+            position=Vec3(gx, gy, 0),
+            color=rgb255(60, 70, 88),
+            on_click=lambda r=gr, c=gc: _on_grid_slot_click(r, c, right_click=False),
+        )
+        glbl = Text(
+            parent=_inventory_panel,
+            text="",
+            origin=(0, 0),
+            position=Vec3(gx, gy, -0.02),
+            scale=0.55,
+            color=color.white,
+        )
+        _grid_slot_buttons.append(gbtn)
+        _grid_slot_labels.append(glbl)
+
+    Text(
+        parent=_inventory_panel,
+        text="->",
+        origin=(0, 0),
+        position=Vec3(0.435, 0.13, -0.02),
+        scale=1.25,
+        color=color.light_gray,
+    )
+
+    def _on_take_output():
+        station = get_active_crafting_station()
+        res = crafting_grid.take_output(player_inventory, station)
+        if res.success:
+            audio_bus.emit("ui.craft")
+            update_held_item()
+            if player is not None:
+                FloatingCombatText(
+                    f"CRAFTED {res.output_item_id.upper()} x{res.crafted_count}",
+                    player.position + Vec3(0, 1.8, 0),
+                    color.cyan,
+                    scale=1.4,
+                )
+        _refresh_inventory_panel(hud_vm.sync(force=True))
+
+    _grid_output_btn = Button(
+        parent=_inventory_panel,
+        text="",
+        scale=(0.145, 0.115),
+        position=Vec3(0.555, 0.13, 0),
+        color=rgb255(46, 54, 70),
+        on_click=_on_take_output,
+    )
+    _grid_output_label = Text(
+        parent=_inventory_panel,
+        text="Empty",
+        origin=(0, 0),
+        position=Vec3(0.555, 0.13, -0.02),
+        scale=0.62,
+        color=color.light_gray,
+    )
+
+    def _on_clear_grid():
+        crafting_grid.clear_and_refund(player_inventory)
         update_held_item()
         _refresh_inventory_panel(hud_vm.sync(force=True))
 
+    Button(
+        parent=_inventory_panel, text="", scale=(0.20, 0.042),
+        position=Vec3(0.24, -0.052, 0), color=rgb255(115, 62, 62),
+        on_click=_on_clear_grid,
+    )
+    Text(
+        parent=_inventory_panel, text="Clear Grid", origin=(0, 0),
+        position=Vec3(0.24, -0.052, -0.02), scale=0.64, color=color.white,
+    )
+    Text(
+        parent=_inventory_panel, text="Click output to craft", origin=(0, 0),
+        position=Vec3(0.555, 0.035, -0.02), scale=0.52, color=color.light_gray,
+    )
+
+    # --- Bottom: 36-Slot Inventory (27 Backpack + 9 Hotbar) ---
+    def _on_inv_slot_click(slot_idx, right_click=False):
+        hud_vm.click_slot(slot_idx, right_click=right_click)
+        update_held_item()
+        _refresh_inventory_panel(hud_vm.sync(force=True))
+
+    # Build in slot-index order: 0..8 = Hotbar (bottom row), 9..35 = Backpack (3 rows above)
     for idx in range(36):
-        row = idx // 9
-        col = idx % 9
+        if idx < 9:
+            col = idx
+            by = -0.405
+        else:
+            b_idx = idx - 9
+            row = b_idx // 9
+            col = b_idx % 9
+            by = -0.140 - row * 0.082
         bx = -0.36 + col * 0.09
-        by = 0.22 - row * 0.095
         btn = Button(
             parent=_inventory_panel,
-            text=" ",
-            scale=(0.082, 0.082),
-            x=bx,
-            y=by,
+            text="",
+            scale=(0.082, 0.074),
+            position=Vec3(bx, by, 0),
             color=rgb255(52, 62, 80),
-            on_click=lambda i=idx: _on_inv_slot_click(i),
+            on_click=lambda i=idx: _on_inv_slot_click(i, right_click=False),
         )
-        if btn.text_entity is not None:
-            btn.text_entity.scale *= 0.48
-        _inv_slot_buttons.append(btn)
-
-    def _on_craft_btn(c_idx):
-        if c_idx < len(_inv_craft_recipe_ids) and _inv_craft_recipe_ids[c_idx]:
-            craft_recipe(_inv_craft_recipe_ids[c_idx])
-            _refresh_inventory_panel(hud_vm.sync(force=True))
-
-    for c_idx in range(6):
-        c_btn = Button(
+        lbl = Text(
             parent=_inventory_panel,
-            text=" ",
-            scale=(0.24, 0.055),
-            x=-0.26 + (c_idx % 3) * 0.26,
-            y=-0.20 - (c_idx // 3) * 0.07,
-            color=rgb255(46, 110, 82),
-            enabled=False,
-            on_click=lambda ci=c_idx: _on_craft_btn(ci),
+            text="",
+            origin=(0, 0),
+            position=Vec3(bx, by, -0.02),
+            scale=0.54,
+            color=color.white,
         )
-        if c_btn.text_entity is not None:
-            c_btn.text_entity.scale *= 0.65
-        _inv_craft_buttons.append(c_btn)
-        _inv_craft_recipe_ids.append(None)
+        _inv_slot_buttons.append(btn)
+        _inv_slot_labels.append(lbl)
+
+    Text(
+        parent=_inventory_panel, text="HOTBAR", origin=(0.5, 0),
+        position=Vec3(-0.42, -0.405, -0.02), scale=0.58, color=color.yellow,
+    )
+    Text(
+        parent=_inventory_panel, text="BAG", origin=(0.5, 0),
+        position=Vec3(-0.42, -0.222, -0.02), scale=0.58, color=color.light_gray,
+    )
+
+
+_SHORT_SLOT_NAMES = {
+    "cobblestone": "Cobble",
+    "crafting_table": "Craft\nTable",
+    "iron_ingot": "Iron\nBar",
+    "gold_ingot": "Gold\nBar",
+    "iron_ore": "Iron\nOre",
+    "gold_ore": "Gold\nOre",
+    "coal_ore": "Coal\nOre",
+    "diamond_ore": "Diamond\nOre",
+    "copper_coin": "Copper\nCoin",
+    "silver_coin": "Silver\nCoin",
+    "gold_coin": "Gold\nCoin",
+    "wooden_pickaxe": "Wood\nPick",
+    "wooden_axe": "Wood\nAxe",
+    "wooden_shovel": "Wood\nShovel",
+    "wooden_sword": "Wood\nSword",
+    "stone_pickaxe": "Stone\nPick",
+    "stone_axe": "Stone\nAxe",
+    "stone_shovel": "Stone\nShovel",
+    "stone_sword": "Stone\nSword",
+    "iron_pickaxe": "Iron\nPick",
+    "iron_sword": "Iron\nSword",
+    "diamond_pickaxe": "Diam.\nPick",
+    "diamond_sword": "Diam.\nSword",
+    "suspicious_lens": "Eye\nLens",
+    "royal_gel_crown": "Gel\nCrown",
+}
+
+
+def _format_cell_label(item_id, count, *, empty_fallback=""):
+    if not item_id or count <= 0:
+        return empty_fallback
+    short = _SHORT_SLOT_NAMES.get(item_id)
+    if short is None:
+        short = item_id.replace("_", " ").title()[:8]
+    if "\n" in short:
+        return f"{short}\nx{count}" if count > 1 else short
+    return f"{short}\nx{count}" if count > 1 else short
 
 
 def _refresh_inventory_panel(snap):
+    global _recipe_page
     if snap is None or not _inv_slot_buttons:
         return
-    craftable = CraftingEngine.list_craftable(
-        player_inventory, station=get_active_crafting_station()
-    )
-    slots, crafts = build_inventory_panel_rows(snap, craftable)
-    for i, btn in enumerate(_inv_slot_buttons):
-        if i < len(slots):
-            s = slots[i]
-            btn.text = s.label
-            btn.color = rgb255(85, 115, 155) if s.is_selected else rgb255(52, 62, 80)
-    for ci, btn in enumerate(_inv_craft_buttons):
-        if ci < len(crafts):
-            c = crafts[ci]
-            _inv_craft_recipe_ids[ci] = c.recipe_id
-            btn.text = c.label
-            btn.enabled = True
+
+    station = get_active_crafting_station()
+    target_grid = 3 if station == CraftingStation.CRAFTING_TABLE else 2
+    crafting_grid.set_grid_size(target_grid, player_inventory)
+
+    # Refresh header & cursor labels
+    if _inv_mode_label is not None:
+        if target_grid == 3:
+            _inv_mode_label.text = "3x3 Crafting Table Active  |  All recipes unlocked"
+            _inv_mode_label.color = color.lime
         else:
-            _inv_craft_recipe_ids[ci] = None
-            btn.enabled = False
+            _inv_mode_label.text = "2x2 Hand Mode  |  Craft a Crafting Table for 3x3 tools & weapons"
+            _inv_mode_label.color = color.azure
+    if _inv_cursor_label is not None:
+        cur = hud_vm.cursor_stack
+        if cur is not None:
+            cname = _format_cell_label(cur.item_id, cur.count).replace("\n", " ")
+            _inv_cursor_label.text = f"Holding: {cname}   (Left-click places all  |  Right-click places 1)"
+            _inv_cursor_label.color = color.yellow
+        else:
+            _inv_cursor_label.text = "Click a green recipe to fill grid or Craft  |  Click items to arrange manually"
+            _inv_cursor_label.color = color.light_gray
+
+    # Refresh 36 inventory slots
+    for i, btn in enumerate(_inv_slot_buttons):
+        slot_st = player_inventory.get_slot(i)
+        is_sel = (i == player_inventory.selected_slot)
+        if slot_st is None:
+            _inv_slot_labels[i].text = f"{i + 1}" if i < 9 else ""
+            _inv_slot_labels[i].color = color.dark_gray
+        else:
+            _inv_slot_labels[i].text = _format_cell_label(slot_st.item_id, slot_st.count)
+            _inv_slot_labels[i].color = color.white
+        if is_sel:
+            btn.color = rgb255(88, 128, 178)
+        elif i < 9:
+            btn.color = rgb255(58, 70, 92)
+        else:
+            btn.color = rgb255(44, 52, 68)
+
+    # Refresh Minecraft 2x2 / 3x3 crafting grid
+    if _grid_section_label is not None:
+        _grid_section_label.text = f"CRAFTING GRID ({target_grid}x{target_grid})"
+    for g_idx in range(9):
+        gr = g_idx // 3
+        gc = g_idx % 3
+        active = (gr < target_grid and gc < target_grid)
+        _grid_slot_buttons[g_idx].enabled = active
+        _grid_slot_labels[g_idx].enabled = active
+        if active:
+            st = crafting_grid.slots[gr * target_grid + gc]
+            if st is None:
+                _grid_slot_labels[g_idx].text = ""
+                _grid_slot_buttons[g_idx].color = rgb255(56, 66, 86)
+            else:
+                _grid_slot_labels[g_idx].text = _format_cell_label(st.item_id, st.count)
+                _grid_slot_buttons[g_idx].color = rgb255(72, 92, 122)
+
+    # Refresh Output Preview Slot
+    matched = crafting_grid.match(station)
+    if _grid_output_btn is not None and _grid_output_label is not None:
+        if matched is not None:
+            _grid_output_btn.color = rgb255(44, 138, 86)
+            _grid_output_label.text = _format_cell_label(matched.output_item_id, matched.output_count)
+            _grid_output_label.color = color.white
+        else:
+            _grid_output_btn.color = rgb255(42, 48, 62)
+            _grid_output_label.text = "Empty"
+            _grid_output_label.color = color.gray
+
+    # Refresh Terraria-style Recipe Book
+    for ckey, cbtn in _recipe_cat_buttons.items():
+        cbtn.color = rgb255(78, 118, 168) if ckey == _recipe_category else rgb255(48, 56, 74)
+
+    entries, safe_page, total_pages = build_recipe_book(
+        player_inventory, station, category=_recipe_category, page=_recipe_page, page_size=6
+    )
+    _recipe_page = safe_page
+    if _recipe_page_label is not None:
+        _recipe_page_label.text = f"Page {safe_page + 1} / {total_pages}"
+
+    for r_idx in range(6):
+        if r_idx < len(entries):
+            e = entries[r_idx]
+            _recipe_row_ids[r_idx] = e.recipe_id
+            _recipe_row_buttons[r_idx].enabled = True
+            _recipe_row_titles[r_idx].enabled = True
+            _recipe_row_costs[r_idx].enabled = True
+            _recipe_row_craft_btns[r_idx].enabled = e.can_craft
+            _recipe_row_craft_labels[r_idx].enabled = e.can_craft
+
+            label = f"{e.output_name} x{e.output_count}" if e.output_count > 1 else e.output_name
+            _recipe_row_titles[r_idx].text = label
+            _recipe_row_costs[r_idx].text = e.ingredients_text
+            if e.can_craft:
+                _recipe_row_buttons[r_idx].color = rgb255(44, 92, 72)
+                _recipe_row_titles[r_idx].color = color.white
+                _recipe_row_costs[r_idx].color = rgb255(195, 240, 210)
+            else:
+                _recipe_row_buttons[r_idx].color = rgb255(40, 46, 58)
+                _recipe_row_titles[r_idx].color = rgb255(175, 182, 195)
+                _recipe_row_costs[r_idx].color = rgb255(215, 140, 140) if e.requires_table and target_grid < 3 else rgb255(145, 152, 166)
+        else:
+            _recipe_row_ids[r_idx] = None
+            _recipe_row_buttons[r_idx].enabled = False
+            _recipe_row_titles[r_idx].enabled = False
+            _recipe_row_costs[r_idx].enabled = False
+            _recipe_row_craft_btns[r_idx].enabled = False
+            _recipe_row_craft_labels[r_idx].enabled = False
 
 SOUND_ASSET_MAP = {}
 _active_music_audio = None
@@ -2027,6 +2485,31 @@ def input(key):
             menu_controller.handle_escape()
         return
 
+    if menu_controller.screen == MenuScreen.INVENTORY:
+        if key == game_config.keybinds.get("inventory", "e"):
+            is_open = menu_controller.toggle_inventory()
+            crafting_grid.clear_and_refund(player_inventory)
+            hud_vm.set_inventory_open(is_open)
+        elif key == 'right mouse down':
+            # Right-click splits stack in inventory or places 1 item in crafting grid
+            for i, btn in enumerate(_inv_slot_buttons):
+                if getattr(btn, 'hovered', False):
+                    hud_vm.click_slot(i, right_click=True)
+                    update_held_item()
+                    _refresh_inventory_panel(hud_vm.sync(force=True))
+                    return
+            n = crafting_grid.grid_size
+            for g_idx, gbtn in enumerate(_grid_slot_buttons):
+                if gbtn.enabled and getattr(gbtn, 'hovered', False):
+                    gr, gc = g_idx // 3, g_idx % 3
+                    if gr < n and gc < n:
+                        hud_vm._cursor_stack = crafting_grid.click_slot(
+                            gr * n + gc, hud_vm._cursor_stack, right_click=True
+                        )
+                        _refresh_inventory_panel(hud_vm.sync(force=True))
+                        return
+        return
+
     if menu_controller.simulation_paused:
         return
 
@@ -2263,6 +2746,8 @@ def unload_world() -> None:
         chunk_store.clear()
     elif hasattr(chunk_store, "columns"):
         chunk_store.columns.clear()
+    crafting_grid.clear_and_refund(player_inventory)
+    hud_vm.set_inventory_open(False)
     generated_chunks.clear()
     dirty_chunks.clear()
     light_engine.columns.clear()
