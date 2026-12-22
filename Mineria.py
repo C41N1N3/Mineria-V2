@@ -44,6 +44,13 @@ from mineria.entities.gear import DamageType, EquipmentLoadout, get_weapon_spec
 from mineria.core.logger import get_logger
 from mineria.core.config import ConfigManager
 from mineria.core.session import GameSession
+from mineria.ui import (
+    block_break_sound_id,
+    build_boss_render_state,
+    build_inventory_panel_rows,
+    compute_atmosphere_tint,
+    compute_block_break_visual,
+)
 from mineria.ui.hud_viewmodel import HudViewModel
 from mineria.ui.menu_controller import MenuScreen
 from mineria.rendering.atlas_shader import create_voxel_tiling_shader, load_atlas_texture_array
@@ -239,6 +246,10 @@ class Chunk:
                 self.entity.clear_texture()
                 self.entity.set_texture(chunk_tile_array, 1)
                 self.entity.set_shader(chunk_tiling_shader)
+                self.entity.set_shader_input(
+                    "u_sky_ambient",
+                    float(_last_shader_ambient if _last_shader_ambient is not None else 1.0),
+                )
             else:
                 self.entity.texture = atlas
             self.entity.set_transparency(False)
@@ -1003,6 +1014,7 @@ def damage_player(raw_damage, kb_direction):
 
     player.kb_vx, _, player.kb_vz = hit.knockback
     player.vy = 4.0
+    audio_bus.emit("player.hurt", position=(player.x, player.y, player.z))
     FloatingCombatText(f"-{hit.damage}", player.position + Vec3(0, 1.6, 0), color.red, scale=1.8)
     update_hearts_hud()
 
@@ -1032,25 +1044,36 @@ sky_color_day = rgb255(135, 206, 235)
 sky_box = None
 _last_sky_rgb = None
 _last_time_hud_text = ""
+_last_shader_ambient = None
 
 day_cycle = game_session.day_cycle
 spawn_director = game_session.spawn_director
 boss_manager = game_session.boss_manager
 
 def update_day_night():
-    global time_of_day, _last_sky_rgb, _last_time_hud_text
+    global time_of_day, _last_sky_rgb, _last_time_hud_text, _last_shader_ambient
     dt = min(time.dt, 0.05)
     if abs(day_cycle.time_of_day - time_of_day) > 1e-4:
         day_cycle.time_of_day = time_of_day
     snap = day_cycle.advance(dt)
     time_of_day = snap.time_of_day
 
-    if snap.sky_rgb != _last_sky_rgb:
-        _last_sky_rgb = snap.sky_rgb
-        current_sky = rgb255(*snap.sky_rgb)
+    weather_snap = weather_system.snapshot() if hasattr(weather_system, "snapshot") else None
+    tint = compute_atmosphere_tint(snap.sky_rgb, weather_snap, game_session.effective_sky_ambient())
+
+    if tint.sky_rgb != _last_sky_rgb:
+        _last_sky_rgb = tint.sky_rgb
+        current_sky = rgb255(*tint.sky_rgb)
         sky_box.color = current_sky
         scene.fog_color = current_sky
+        scene.fog_density = tint.fog_density
         window.color = current_sky
+
+    if _last_shader_ambient is None or abs(tint.shader_ambient - _last_shader_ambient) > 0.01:
+        _last_shader_ambient = tint.shader_ambient
+        for c in chunks.values():
+            if c.has_mesh and c.entity is not None:
+                c.entity.set_shader_input("u_sky_ambient", tint.shader_ambient)
 
     hud_vm.update_time_label(snap.hud_label)
     if snap.hud_label != _last_time_hud_text:
@@ -1347,7 +1370,20 @@ _menu_backdrop = None
 _title_panel = None
 _pause_panel = None
 _settings_panel = None
+_inventory_panel = None
 _settings_buttons = {}
+_inv_slot_buttons = []
+_inv_craft_buttons = []
+_inv_craft_recipe_ids = []
+
+block_outline = None
+block_crack = None
+mine_bar_bg = None
+mine_bar_fg = None
+boss_entity = None
+boss_bar_bg = None
+boss_bar_fg = None
+boss_bar_text = None
 
 _DIFFICULTIES = ("peaceful", "normal", "hard")
 _FOV_OPTIONS = (70.0, 80.0, 90.0, 100.0)
@@ -1375,7 +1411,7 @@ def _render_menu_overlay(menu_snap):
     mouse.locked = menu_snap.mouse_locked
     mouse.visible = not menu_snap.mouse_locked
     screen = menu_snap.screen
-    show_any = screen in (MenuScreen.TITLE, MenuScreen.PAUSE, MenuScreen.SETTINGS)
+    show_any = screen in (MenuScreen.TITLE, MenuScreen.PAUSE, MenuScreen.SETTINGS, MenuScreen.INVENTORY)
     if _menu_backdrop is not None:
         _menu_backdrop.enabled = show_any
     if _title_panel is not None:
@@ -1386,6 +1422,10 @@ def _render_menu_overlay(menu_snap):
         _settings_panel.enabled = (screen == MenuScreen.SETTINGS)
         if screen == MenuScreen.SETTINGS:
             _refresh_settings_labels()
+    if _inventory_panel is not None:
+        _inventory_panel.enabled = (screen == MenuScreen.INVENTORY)
+        if screen == MenuScreen.INVENTORY:
+            _refresh_inventory_panel(hud_vm.sync(force=True))
     if pause_overlay is not None:
         pause_overlay.enabled = False
     if held_item is not None:
@@ -1596,6 +1636,88 @@ def _init_menu_ui():
     )
     _refresh_settings_labels()
 
+    # 4. Inventory & Crafting Panel (36 slots + 6 craftable buttons)
+    global _inventory_panel
+    _inv_slot_buttons.clear()
+    _inv_craft_buttons.clear()
+    _inv_craft_recipe_ids.clear()
+    _inventory_panel = Entity(parent=camera.ui, z=-1.0, enabled=False)
+    Text(
+        parent=_inventory_panel,
+        text="INVENTORY & CRAFTING (E / ESC to Close)",
+        origin=(0, 0),
+        y=0.36,
+        scale=1.6,
+        color=color.white,
+    )
+
+    def _on_inv_slot_click(slot_idx):
+        hud_vm.click_slot(slot_idx)
+        update_held_item()
+        _refresh_inventory_panel(hud_vm.sync(force=True))
+
+    for idx in range(36):
+        row = idx // 9
+        col = idx % 9
+        bx = -0.36 + col * 0.09
+        by = 0.22 - row * 0.095
+        btn = Button(
+            parent=_inventory_panel,
+            text=" ",
+            scale=(0.082, 0.082),
+            x=bx,
+            y=by,
+            color=rgb255(52, 62, 80),
+            on_click=lambda i=idx: _on_inv_slot_click(i),
+        )
+        if btn.text_entity is not None:
+            btn.text_entity.scale *= 0.55
+        _inv_slot_buttons.append(btn)
+
+    def _on_craft_btn(c_idx):
+        if c_idx < len(_inv_craft_recipe_ids) and _inv_craft_recipe_ids[c_idx]:
+            craft_recipe(_inv_craft_recipe_ids[c_idx])
+            _refresh_inventory_panel(hud_vm.sync(force=True))
+
+    for c_idx in range(6):
+        c_btn = Button(
+            parent=_inventory_panel,
+            text=" ",
+            scale=(0.24, 0.055),
+            x=-0.26 + (c_idx % 3) * 0.26,
+            y=-0.20 - (c_idx // 3) * 0.07,
+            color=rgb255(46, 110, 82),
+            enabled=False,
+            on_click=lambda ci=c_idx: _on_craft_btn(ci),
+        )
+        if c_btn.text_entity is not None:
+            c_btn.text_entity.scale *= 0.65
+        _inv_craft_buttons.append(c_btn)
+        _inv_craft_recipe_ids.append(None)
+
+
+def _refresh_inventory_panel(snap):
+    if snap is None or not _inv_slot_buttons:
+        return
+    craftable = CraftingEngine.list_craftable(
+        player_inventory, station=get_active_crafting_station()
+    )
+    slots, crafts = build_inventory_panel_rows(snap, craftable)
+    for i, btn in enumerate(_inv_slot_buttons):
+        if i < len(slots):
+            s = slots[i]
+            btn.text = s.label
+            btn.color = rgb255(85, 115, 155) if s.is_selected else rgb255(52, 62, 80)
+    for ci, btn in enumerate(_inv_craft_buttons):
+        if ci < len(crafts):
+            c = crafts[ci]
+            _inv_craft_recipe_ids[ci] = c.recipe_id
+            btn.text = c.label
+            btn.enabled = True
+        else:
+            _inv_craft_recipe_ids[ci] = None
+            btn.enabled = False
+
 SOUND_ASSET_MAP = {}
 _active_music_audio = None
 
@@ -1768,27 +1890,69 @@ def update():
                         for item_id, qty in boss_res.loot_drops:
                             TerrariaDrop(item_id, player.position + Vec3(0, 1.0, 0), count=qty)
 
-        if held_keys['left mouse'] and player is not None:
+        # Sync 3D boss entity & top-center Boss HP bar
+        bs = build_boss_render_state(boss_manager)
+        if boss_entity is not None:
+            boss_entity.enabled = bs.active
+            if bs.active:
+                boss_entity.position = Vec3(*bs.position)
+                boss_entity.scale = Vec3(*bs.scale)
+                boss_entity.color = rgb255(*bs.color_rgb)
+        if boss_bar_bg is not None and boss_bar_fg is not None and boss_bar_text is not None:
+            boss_bar_bg.enabled = bs.active
+            boss_bar_fg.enabled = bs.active
+            boss_bar_text.enabled = bs.active
+            if bs.active:
+                boss_bar_fg.scale_x = max(0.001, 0.45 * bs.hp_ratio)
+                boss_bar_text.text = f"{bs.display_name}  ({bs.hp}/{bs.max_hp})"
+
+        # Block targeting, mining progress & crack overlay (skip mining when aiming at a mob)
+        target_pos = None
+        mine_progress = 0.0
+        if player is not None:
             block_hit = voxel_raycast(camera.world_position, camera.forward, max_distance=6.0, world_dict=chunk_store)
             if block_hit:
                 target_pos = block_hit['block']
-                block_name = chunk_store.get_block_name(*target_pos)
-                sel = player_inventory.selected_stack
-                tool_id = sel.item_id if sel is not None else None
-                if block_name is not None:
-                    broken, _progress = mining_session.tick(dt, target_pos, block_name, tool_id)
-                    if broken:
-                        del_block(*target_pos)
-                        particle_pool.emit_block_break(target_pos)
-                        rebuild_chunks_around(target_pos)
-                        drop_id = resolve_mining_drop(block_name, tool_id)
-                        if drop_id is not None:
-                            player_inventory.add_item(drop_id, 1)
-                            update_held_item()
-            else:
+                aiming_mob = find_melee_target(camera.world_position, camera.forward, min(4.2, block_hit['distance']), active_mobs)
+                if held_keys['left mouse'] and aiming_mob is None:
+                    block_name = chunk_store.get_block_name(*target_pos)
+                    sel = player_inventory.selected_stack
+                    tool_id = sel.item_id if sel is not None else None
+                    if block_name is not None:
+                        broken, mine_progress = mining_session.tick(dt, target_pos, block_name, tool_id)
+                        if broken:
+                            del_block(*target_pos)
+                            audio_bus.emit(block_break_sound_id(block_name), position=target_pos)
+                            particle_pool.emit_block_break(target_pos)
+                            rebuild_chunks_around(target_pos)
+                            drop_id = resolve_mining_drop(block_name, tool_id)
+                            if drop_id is not None:
+                                player_inventory.add_item(drop_id, 1)
+                                update_held_item()
+                elif mining_session.active:
+                    mining_session.reset()
+            elif mining_session.active:
                 mining_session.reset()
-        elif mining_session.active:
-            mining_session.reset()
+
+        vis = compute_block_break_visual(
+            target_pos,
+            mining_active=mining_session.active,
+            progress=mine_progress,
+        )
+        if block_outline is not None:
+            block_outline.enabled = vis.show_outline
+            if vis.show_outline:
+                block_outline.position = Vec3(*vis.target_pos)
+        if block_crack is not None:
+            block_crack.enabled = vis.show_crack
+            if vis.show_crack:
+                block_crack.position = Vec3(*vis.target_pos)
+                block_crack.color = color.rgba(*vis.overlay_rgba)
+        if mine_bar_bg is not None and mine_bar_fg is not None:
+            mine_bar_bg.enabled = vis.show_crack
+            mine_bar_fg.enabled = vis.show_crack
+            if vis.show_crack:
+                mine_bar_fg.scale_x = max(0.001, 0.14 * vis.progress)
 
         with frame_profiler.stage("hud"):
             hud_vm.update_vitals(player_hp, player_max_hp)
@@ -1820,6 +1984,7 @@ def craft_recipe(recipe_id, times=1):
     station = get_active_crafting_station()
     result = CraftingEngine.craft(player_inventory, recipe_id, station=station, times=times)
     if result.success:
+        audio_bus.emit("ui.craft")
         update_held_item()
         if player is not None:
             FloatingCombatText(
@@ -1858,7 +2023,8 @@ def input(key):
         selected_block_idx = player_inventory.scroll_slot(1)
         update_held_item()
     elif key == game_config.keybinds.get("inventory", "e"):
-        hud_vm.toggle_inventory()
+        is_open = menu_controller.toggle_inventory()
+        hud_vm.set_inventory_open(is_open)
     elif key == game_config.keybinds.get("debug_hud", "f3"):
         new_state = not game_config.show_debug_hud
         config_manager.update(show_debug_hud=new_state)
@@ -1890,7 +2056,18 @@ def input(key):
             kb_dir = (camera.forward.x, camera.forward.y, camera.forward.z)
             result = resolve_weapon_attack(weapon, hit_mob.defense, kb_dir, hit_mob.knockback_resist)
             hit_mob.take_damage(result.damage, camera.forward)
+            audio_bus.emit("combat.hit", position=(hit_mob.x, hit_mob.y, hit_mob.z))
             return
+
+        if boss_manager.active_boss is not None and boss_entity is not None and boss_entity.enabled:
+            if distance(camera.world_position, boss_entity.position) <= weapon.reach + 1.5:
+                boss = boss_manager.active_boss
+                kb_dir = (camera.forward.x, camera.forward.y, camera.forward.z)
+                result = resolve_weapon_attack(weapon, boss.defense, kb_dir, 0.8)
+                boss.apply_hit(result.damage)
+                audio_bus.emit("combat.hit", position=(boss_entity.x, boss_entity.y, boss_entity.z))
+                FloatingCombatText(f"-{result.damage}", boss_entity.position + Vec3(0, 1.5, 0), color.gold, scale=1.8)
+                return
                 
     elif key == 'right mouse down':
         sel = player_inventory.selected_stack
@@ -1906,6 +2083,8 @@ def input(key):
             )
             if banner and player is not None:
                 FloatingCombatText(banner, player.position + Vec3(0, 2.2, 0), color.gold, scale=1.8)
+            if boss is not None:
+                audio_bus.emit("boss.roar", position=(player.x, player.y, player.z))
             update_held_item()
             return
         arm_swing()
@@ -1920,6 +2099,7 @@ def input(key):
             place_block = player_inventory.selected_block
             if place_block is not None and can_place_block_at(place_pos, player):
                 set_block(*place_pos, place_block)
+                audio_bus.emit("block.place", position=place_pos)
                 player_inventory.consume_selected(1)
                 rebuild_chunks_around(place_pos)
                 update_held_item()
@@ -1931,11 +2111,25 @@ def input(key):
 def _init_hud_and_atmosphere() -> None:
     """Create skybox, lighting, HUD overlays, health hearts, and held item viewmodel."""
     global hurt_vignette, sky_box, held_item, hud_text, coord_text, time_hud, perf_hud, pause_overlay
-    global _last_sky_rgb, _last_time_hud_text, _last_coord_text
+    global block_outline, block_crack, mine_bar_bg, mine_bar_fg
+    global boss_entity, boss_bar_bg, boss_bar_fg, boss_bar_text
+    global _last_sky_rgb, _last_time_hud_text, _last_coord_text, _last_shader_ambient
 
     _last_sky_rgb = None
     _last_time_hud_text = ""
     _last_coord_text = ""
+    _last_shader_ambient = None
+
+    block_outline = Entity(model='cube', wireframe=True, color=color.black90, scale=1.006, enabled=False)
+    block_crack = Entity(model='cube', color=color.clear, scale=1.01, enabled=False)
+    block_crack.set_transparency(True)
+    mine_bar_bg = Entity(parent=camera.ui, model='quad', color=color.black90, scale=(0.145, 0.014), position=(0, -0.055), z=-0.2, enabled=False)
+    mine_bar_fg = Entity(parent=camera.ui, model='quad', color=color.orange, scale=(0.14, 0.009), position=(0, -0.055), z=-0.21, enabled=False)
+
+    boss_entity = Entity(model='cube', color=color.red, scale=(2.5, 2.5, 2.5), enabled=False)
+    boss_bar_bg = Entity(parent=camera.ui, model='quad', color=color.black90, scale=(0.46, 0.026), position=(0, 0.42), z=-0.2, enabled=False)
+    boss_bar_fg = Entity(parent=camera.ui, model='quad', color=color.red, scale=(0.45, 0.018), position=(0, 0.42), z=-0.21, enabled=False)
+    boss_bar_text = Text(text="", origin=(0, 0), position=(0, 0.455), scale=1.1, color=color.gold, enabled=False)
 
     hurt_vignette = Entity(parent=camera.ui, model='quad', color=color.clear, scale=(2, 2), enabled=False)
 

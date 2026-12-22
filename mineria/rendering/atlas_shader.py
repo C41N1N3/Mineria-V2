@@ -4,6 +4,8 @@ Governed by MINERIA_MASTER_DEVELOPMENT_PROMPT_LOSSLESS.md (MESH-001, MESH-006, M
 
 Slices the 4x4 block texture atlas into a 16-layer Texture2DArray with hardware
 WM_repeat so greedy-merged W x H quads tile cleanly with zero atlas bleeding.
+Supports optional live ``u_sky_ambient`` uniform for smooth day/night/weather
+tinting without re-meshing chunks (defaults safely to 1.0 when unset).
 """
 
 from pathlib import Path
@@ -33,6 +35,7 @@ void main() {
 
 VOXEL_TILING_FRAG_GLSL = """#version 130
 uniform sampler2DArray p3d_Texture0;
+uniform float u_sky_ambient;
 uniform struct {
     vec4 color;
     float density;
@@ -47,7 +50,8 @@ in float v_eye_dist;
 out vec4 fragColor;
 
 void main() {
-    vec4 texel = texture(p3d_Texture0, v_uv) * v_color;
+    float amb = (u_sky_ambient > 0.001) ? u_sky_ambient : 1.0;
+    vec4 texel = texture(p3d_Texture0, v_uv) * vec4(v_color.rgb * amb, v_color.a);
     float fog_factor = clamp((p3d_Fog.end - v_eye_dist) * p3d_Fog.scale, 0.0, 1.0);
     vec3 final_rgb = mix(p3d_Fog.color.rgb, texel.rgb, fog_factor);
     fragColor = vec4(final_rgb, texel.a);
@@ -95,7 +99,7 @@ def load_atlas_texture_array(atlas_path: Path) -> Any:
 
 
 def create_voxel_tiling_shader() -> Any:
-    """Compiles the GLSL 2D-texture-array tiling + linear fog shader."""
+    """Compiles the GLSL 2D-texture-array tiling + linear fog + live ambient shader."""
     import panda3d.core as p3d
 
     return p3d.Shader.make(
