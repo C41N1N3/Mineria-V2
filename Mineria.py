@@ -144,6 +144,7 @@ def set_block(x, y, z, block):
     chunk_store.set_block(x, y, z, block)
     dirty_chunks.add(get_chunk_coord(x, z))
     light_engine.on_block_changed(x, y, z, old_block, block)
+    light_engine.step(max_nodes=512)
     fluid_engine.on_solid_block_changed(x, y, z)
     mesh_scheduler.notify_block_modified(x, y, z)
 
@@ -152,6 +153,7 @@ def del_block(x, y, z):
     chunk_store.del_block(x, y, z)
     dirty_chunks.add(get_chunk_coord(x, z))
     light_engine.on_block_changed(x, y, z, old_block, None)
+    light_engine.step(max_nodes=512)
     fluid_engine.on_solid_block_changed(x, y, z)
     mesh_scheduler.notify_block_modified(x, y, z)
 

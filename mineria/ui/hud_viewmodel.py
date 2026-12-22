@@ -314,10 +314,10 @@ class HudViewModel:
         if slot_index < self.inventory.hotbar_size:
             self._dirty_sections.add("hotbar")
 
-    def sync(self) -> Optional[HudSnapshot]:
+    def sync(self, *, force: bool = False) -> Optional[HudSnapshot]:
         """
         Returns a fresh HudSnapshot if any section or underlying Inventory/Equipment
-        changed since the last sync; otherwise returns None (zero-cost idle frame).
+        changed since the last sync (or when ``force=True``); otherwise returns None.
         """
         if self.inventory.dirty:
             self.inventory.clear_dirty()
@@ -331,7 +331,7 @@ class HudViewModel:
                 self._last_defense = cur_def
                 self._dirty_sections.add("health")
 
-        if not self._dirty_sections:
+        if not self._dirty_sections and not force:
             return None
 
         changed = tuple(sorted(self._dirty_sections))
