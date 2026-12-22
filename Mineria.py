@@ -2238,7 +2238,10 @@ def unload_world() -> None:
         camera.parent = scene
         destroy(player)
         player = None
-    chunk_store.clear()
+    if hasattr(chunk_store, "clear"):
+        chunk_store.clear()
+    elif hasattr(chunk_store, "columns"):
+        chunk_store.columns.clear()
     generated_chunks.clear()
     dirty_chunks.clear()
 
