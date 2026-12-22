@@ -118,6 +118,43 @@ class TestVoxelLighting(unittest.TestCase):
         self.assertNotIn("ursina", sys.modules)
         self.assertNotIn("panda3d", sys.modules)
 
+    def test_08_overhang_block_break_propagates_skylight_immediately(self) -> None:
+        store = ChunkStore()
+        # Solid ground across chunks (0,0) and (1,0) plus an overhang roof covering (4, 5, 4)
+        for cx in range(3):
+            for x in range(cx * 16, (cx + 1) * 16):
+                for z in range(16):
+                    store.set_block(x, 0, z, "stone")
+                    store.set_block(x, 4, z, "dirt")
+        # Build solid overhang slab at y=6 above (4, 5, 4) and fill (4, 5, 4) with dirt
+        for x in range(3, 8):
+            for z in range(3, 8):
+                store.set_block(x, 6, z, "dirt")
+        store.set_block(4, 5, 4, "dirt")
+        store.set_block(3, 5, 4, "dirt")
+        # Put a block of air at (2, 5, 4) directly exposed to sky (outside overhang)
+        engine = LightEngine(store)
+        for cx in range(3):
+            engine.initialize_chunk(cx, 0)
+        # Do NOT flush — simulate large backlog of initialized chunks during live play
+        self.assertGreater(engine.pending_updates, 0)
+
+        # Confirm (3, 5, 4) and (4, 5, 4) start dark beneath the overhang
+        self.assertEqual(engine.get_sky_light(3, 5, 4), 0)
+        self.assertEqual(engine.get_sky_light(4, 5, 4), 0)
+
+        # Break the blocks at (3, 5, 4) and (4, 5, 4) under the overhang
+        store.del_block(3, 5, 4)
+        engine.on_block_changed(3, 5, 4, "dirt", None)
+        engine.step(max_nodes=512)
+        store.del_block(4, 5, 4)
+        engine.on_block_changed(4, 5, 4, "dirt", None)
+        engine.step(max_nodes=512)
+
+        # Horizontal skylight must immediately flood from sunlit (2, 5, 4) under the overhang
+        self.assertGreater(engine.get_sky_light(3, 5, 4), 0)
+        self.assertGreater(engine.get_sky_light(4, 5, 4), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

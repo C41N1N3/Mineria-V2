@@ -214,6 +214,14 @@ class LightEngine:
         (torches, glowing ores) inside chunk (cx, cz), queuing BFS spread.
         """
         lcol = self.get_or_create_column(cx, cz)
+        col = self.store.get_column(cx, cz)
+        max_solid_y = (
+            (col.max_y_idx + CHUNK_MIN_Y)
+            if (col is not None and col.non_empty_count > 0)
+            else CHUNK_MIN_Y
+        )
+        if col is not None and col.overflow:
+            max_solid_y = max(max_solid_y, max(wy for _, wy, _ in col.overflow))
         x0 = cx * CHUNK_SIZE
         z0 = cz * CHUNK_SIZE
 
@@ -226,14 +234,14 @@ class LightEngine:
                     bid = self.store.get_block_id(wx, y, wz)
                     if bid == AIR_ID:
                         lcol.set_sky(lx, y, lz, sky_val)
-                        if sky_val > 1:
+                        if sky_val > 1 and y <= max_solid_y:
                             self._sky_add.append((wx, y, wz))
                     else:
                         bname = self.store.get_block_name(wx, y, wz)
                         if bname in BLOCK_LIGHT_ATTENUATION:
                             sky_val = max(0, sky_val - BLOCK_LIGHT_ATTENUATION[bname])
                             lcol.set_sky(lx, y, lz, sky_val)
-                            if sky_val > 1:
+                            if sky_val > 1 and y <= max_solid_y:
                                 self._sky_add.append((wx, y, wz))
                         else:
                             sky_val = 0
@@ -291,14 +299,14 @@ class LightEngine:
             for dx, dy, dz in _NEIGHBORS_6:
                 nx, ny, nz = wx + dx, wy + dy, wz + dz
                 if self.get_block_light(nx, ny, nz) > 1:
-                    self._block_add.append((nx, ny, nz))
+                    self._block_add.appendleft((nx, ny, nz))
 
         # Sky light update
         if new_block is not None and new_block not in TRANSPARENT_BLOCKS:
             old_sky = self.get_sky_light(wx, wy, wz)
             if old_sky > 0:
                 self._set_sky_light(wx, wy, wz, 0)
-                self._sky_rem.append((wx, wy, wz, old_sky))
+                self._sky_rem.appendleft((wx, wy, wz, old_sky))
         else:
             # Re-check vertical skylight column from above
             above_sky = self.get_sky_light(wx, wy + 1, wz)
@@ -306,11 +314,11 @@ class LightEngine:
             new_sky = max(0, above_sky - atten) if above_sky == MAX_LIGHT and atten == 0 else max(0, above_sky - max(1, atten))
             if new_sky > self.get_sky_light(wx, wy, wz):
                 self._set_sky_light(wx, wy, wz, new_sky)
-                self._sky_add.append((wx, wy, wz))
+                self._sky_add.appendleft((wx, wy, wz))
             for dx, dy, dz in _NEIGHBORS_6:
                 nx, ny, nz = wx + dx, wy + dy, wz + dz
                 if self.get_sky_light(nx, ny, nz) > 1:
-                    self._sky_add.append((nx, ny, nz))
+                    self._sky_add.appendleft((nx, ny, nz))
 
     # ------------------------------------------------------------------
     # Time-Sliced BFS Stepping (LIGHT-005, LIGHT-006, LIGHT-007)
